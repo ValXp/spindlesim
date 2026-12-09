@@ -235,7 +235,7 @@ impl DriveEngine {
             std_inq[2] = 0x05; // SPC-3
             std_inq[3] = 0x02; // Response data format 2
             std_inq[4] = 31; // Additional length
-            std_inq[7] = 0x02; // CmdQue
+            std_inq[7] = 0x00; // Single-queue IDE drive (no tagged command queuing)
             copy_ascii_padded(&mut std_inq[8..16], self.physics.preset.scsi_vendor);
             copy_ascii_padded(&mut std_inq[16..32], self.physics.preset.scsi_product);
             copy_ascii_padded(&mut std_inq[32..36], self.physics.preset.scsi_revision);

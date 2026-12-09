@@ -167,7 +167,7 @@ fn main() -> ExitCode {
     };
 
     let physics = DrivePhysics::new(preset.clone(), total_sectors, Some(rpm));
-    let audio = LiveAudio::start(
+    let mut audio = LiveAudio::start(
         preset.acoustic,
         cli.volume,
         cli.spindle_volume,
@@ -248,7 +248,7 @@ fn main() -> ExitCode {
     if !cli.no_audio || cli.wav_out.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(600));
     }
-    audio.flush_wav();
+    audio.stop_and_flush();
 
     match run_res {
         Ok(()) => ExitCode::SUCCESS,

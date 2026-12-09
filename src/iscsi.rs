@@ -153,7 +153,8 @@ impl SessionState {
     }
 
     fn max_cmd_sn(&self) -> u32 {
-        self.exp_cmd_sn.wrapping_add(64)
+        // Single-command window matching a single-queue 2000-era IDE drive.
+        self.exp_cmd_sn
     }
 
     fn alloc_ttt(&mut self) -> u32 {
@@ -479,16 +480,9 @@ fn handle_text(
 
     for (k, v) in &kvs {
         if k == "SendTargets" && (v == "All" || v == &sess.target_iqn || v.is_empty()) {
-            let advertised_ip = if sess.local_addr.ip().is_unspecified() {
-                "127.0.0.1".to_string()
-            } else {
-                sess.local_addr.ip().to_string()
-            };
+            let portal = format_target_portal(sess.local_addr);
             reply_kvs.push(("TargetName", sess.target_iqn.clone()));
-            reply_kvs.push((
-                "TargetAddress",
-                format!("{advertised_ip}:{},1", sess.local_addr.port()),
-            ));
+            reply_kvs.push(("TargetAddress", format!("{portal},1")));
         }
     }
 
@@ -569,6 +563,7 @@ fn handle_scsi_cmd(
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let mut final_bit = (pdu.bhs[1] & 0x80) != 0;
+    let is_read = (pdu.bhs[1] & 0x40) != 0;
     let is_write = (pdu.bhs[1] & 0x20) != 0;
     let lun = u16::from_be_bytes([pdu.bhs[8], pdu.bhs[9]]) as u64;
     let itt = [pdu.bhs[16], pdu.bhs[17], pdu.bhs[18], pdu.bhs[19]];
@@ -597,7 +592,12 @@ fn handle_scsi_cmd(
                     "EOF waiting for unsolicited Data-Out",
                 ));
             };
-            if (dpdu.bhs[0] & 0x3F) != OP_DATA_OUT {
+            let op = dpdu.bhs[0] & 0x3F;
+            if op == OP_NOP_OUT {
+                handle_nop_out(stream, sess, &dpdu, (dpdu.bhs[0] & 0x40) != 0)?;
+                continue;
+            }
+            if op != OP_DATA_OUT {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "expected SCSI Data-Out PDU",
@@ -646,7 +646,12 @@ fn handle_scsi_cmd(
                         "EOF waiting for R2T Data-Out",
                     ));
                 };
-                if (dpdu.bhs[0] & 0x3F) != OP_DATA_OUT {
+                let op = dpdu.bhs[0] & 0x3F;
+                if op == OP_NOP_OUT {
+                    handle_nop_out(stream, sess, &dpdu, (dpdu.bhs[0] & 0x40) != 0)?;
+                    continue;
+                }
+                if op != OP_DATA_OUT {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "expected Data-Out for R2T",
@@ -700,8 +705,8 @@ fn handle_scsi_cmd(
     }
 
     // Send Data-In PDUs (with piggybacked GOOD status on final PDU when appropriate) or SCSI Response.
-    if scsi_resp.status == STATUS_GOOD && !scsi_resp.data_in.is_empty() {
-        let send_len = scsi_resp.data_in.len().min(expected_len);
+    let send_len = scsi_resp.data_in.len().min(expected_len);
+    if scsi_resp.status == STATUS_GOOD && send_len > 0 {
         let underflow = expected_len.saturating_sub(send_len);
         let overflow = scsi_resp.data_in.len().saturating_sub(expected_len);
         let max_seg = sess.max_recv_data_seg_len.max(512);
@@ -748,10 +753,22 @@ fn handle_scsi_cmd(
         return Ok(());
     }
 
-    // SCSI Response PDU (zero-data GOOD or CHECK CONDITION with Sense Data).
+    // SCSI Response PDU (zero-data GOOD, zero-expected-length overflow, or CHECK CONDITION with Sense Data).
     let mut resp_bhs = [0u8; 48];
     resp_bhs[0] = OP_SCSI_RESP;
-    resp_bhs[1] = 0x80;
+    let mut resp_flags = 0x80u8;
+    if scsi_resp.status == STATUS_GOOD {
+        if scsi_resp.data_in.len() > expected_len {
+            resp_flags |= 0x04; // Residual Overflow (O)
+            let residual = (scsi_resp.data_in.len() - expected_len) as u32;
+            resp_bhs[44..48].copy_from_slice(&residual.to_be_bytes());
+        } else if is_read && expected_len > scsi_resp.data_in.len() {
+            resp_flags |= 0x02; // Residual Underflow (U)
+            let residual = (expected_len - scsi_resp.data_in.len()) as u32;
+            resp_bhs[44..48].copy_from_slice(&residual.to_be_bytes());
+        }
+    }
+    resp_bhs[1] = resp_flags;
     resp_bhs[2] = 0x00; // Command Completed at Target
     resp_bhs[3] = scsi_resp.status;
     resp_bhs[16..20].copy_from_slice(&itt);
@@ -768,4 +785,26 @@ fn handle_scsi_cmd(
     }
 
     write_pdu(stream, &mut resp_bhs, &sense_payload)
+}
+
+/// Format an iSCSI TargetAddress host:port portal per RFC 3720 (bracketing IPv6 addresses).
+pub fn format_target_portal(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip = if v4.ip().is_unspecified() {
+                std::net::Ipv4Addr::LOCALHOST
+            } else {
+                *v4.ip()
+            };
+            format!("{ip}:{}", v4.port())
+        }
+        SocketAddr::V6(v6) => {
+            let ip = if v6.ip().is_unspecified() {
+                std::net::Ipv6Addr::LOCALHOST
+            } else {
+                *v6.ip()
+            };
+            format!("[{ip}]:{}", v6.port())
+        }
+    }
 }

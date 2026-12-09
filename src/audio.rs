@@ -2,7 +2,9 @@ use std::f32::consts::TAU;
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
@@ -462,6 +464,7 @@ impl WavRecorder {
         let file = self.writer.get_mut();
         file.seek(SeekFrom::Start(0))?;
         write_wav_header(file, self.sample_rate, data_bytes)?;
+        file.seek(SeekFrom::End(0))?;
         file.flush()
     }
 }
@@ -517,7 +520,9 @@ impl AudioHandle {
 
 /// Live audio output manager (keeps the `cpal` stream alive while running).
 pub struct LiveAudio {
-    _stream: Option<cpal::Stream>,
+    stream: Option<cpal::Stream>,
+    wav_stop: Option<Arc<AtomicBool>>,
+    wav_thread: Option<JoinHandle<()>>,
     recorder: Option<Arc<Mutex<WavRecorder>>>,
     pub handle: AudioHandle,
     pub backend_info: String,
@@ -533,7 +538,9 @@ impl LiveAudio {
     ) -> Self {
         if !enable_speakers && wav_out.is_none() {
             return Self {
-                _stream: None,
+                stream: None,
+                wav_stop: None,
+                wav_thread: None,
                 recorder: None,
                 handle: AudioHandle::disabled(),
                 backend_info: "disabled".to_string(),
@@ -549,10 +556,12 @@ impl LiveAudio {
                 if let Ok(rec) = WavRecorder::create(wav_path, 44_100) {
                     let rec = Arc::new(Mutex::new(rec));
                     let rec_bg = Arc::clone(&rec);
-                    std::thread::spawn(move || {
+                    let stop_flag = Arc::new(AtomicBool::new(false));
+                    let stop_bg = Arc::clone(&stop_flag);
+                    let thread_handle = std::thread::spawn(move || {
                         let mut synth = HddSynth::new(44_100.0, profile, master_volume, spindle_volume);
                         let chunk = 441usize; // 10 ms chunks
-                        loop {
+                        while !stop_bg.load(Ordering::Relaxed) {
                             drain_events(&rx, &mut synth);
                             if let Ok(mut guard) = rec_bg.lock() {
                                 for _ in 0..chunk {
@@ -564,7 +573,9 @@ impl LiveAudio {
                         }
                     });
                     return Self {
-                        _stream: None,
+                        stream: None,
+                        wav_stop: Some(stop_flag),
+                        wav_thread: Some(thread_handle),
                         recorder: Some(rec),
                         handle,
                         backend_info: format!("wav-only ({})", wav_path.display()),
@@ -572,7 +583,9 @@ impl LiveAudio {
                 }
             }
             return Self {
-                _stream: None,
+                stream: None,
+                wav_stop: None,
+                wav_thread: None,
                 recorder: None,
                 handle: AudioHandle::disabled(),
                 backend_info: "disabled".to_string(),
@@ -582,7 +595,9 @@ impl LiveAudio {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
             return Self {
-                _stream: None,
+                stream: None,
+                wav_stop: None,
+                wav_thread: None,
                 recorder: None,
                 handle: AudioHandle::disabled(),
                 backend_info: "no default audio output device found (continuing silently)"
@@ -592,7 +607,9 @@ impl LiveAudio {
 
         let Ok(default_cfg) = device.default_output_config() else {
             return Self {
-                _stream: None,
+                stream: None,
+                wav_stop: None,
+                wav_thread: None,
                 recorder: None,
                 handle: AudioHandle::disabled(),
                 backend_info: "could not query audio device config (continuing silently)"
@@ -621,21 +638,27 @@ impl LiveAudio {
             Ok(stream) => {
                 if let Err(err) = stream.play() {
                     return Self {
-                        _stream: None,
+                        stream: None,
+                        wav_stop: None,
+                        wav_thread: None,
                         recorder,
                         handle: AudioHandle::disabled(),
                         backend_info: format!("audio start failed ({err}); continuing silently"),
                     };
                 }
                 Self {
-                    _stream: Some(stream),
+                    stream: Some(stream),
+                    wav_stop: None,
+                    wav_thread: None,
                     recorder,
                     handle,
                     backend_info: format!("{device_name} @ {sample_rate} Hz ({channels} ch)"),
                 }
             }
             Err(err) => Self {
-                _stream: None,
+                stream: None,
+                wav_stop: None,
+                wav_thread: None,
                 recorder,
                 handle: AudioHandle::disabled(),
                 backend_info: format!("audio stream init failed ({err}); continuing silently"),
@@ -643,12 +666,28 @@ impl LiveAudio {
         }
     }
 
-    pub fn flush_wav(&self) {
+    /// Stop active audio playback/recording before finalizing the WAV header.
+    pub fn stop_and_flush(&mut self) {
+        // Drop the cpal stream first so its callback stops writing samples.
+        drop(self.stream.take());
+        // Stop and join the headless WAV thread if active.
+        if let Some(flag) = self.wav_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.wav_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(rec) = &self.recorder {
             if let Ok(mut guard) = rec.lock() {
                 let _ = guard.finalize();
             }
         }
+    }
+}
+
+impl Drop for LiveAudio {
+    fn drop(&mut self) {
+        self.stop_and_flush();
     }
 }
 

@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use spindlesim::audio::{render_demo_wav, AudioHandle, HddSynth};
-use spindlesim::iscsi::{IscsiConfig, IscsiServer};
+use spindlesim::iscsi::{format_target_portal, IscsiConfig, IscsiServer};
 use spindlesim::physics::{DrivePhysics, MechanicalEvent, SpindleState, ZbrGeometry};
 use spindlesim::presets::{find_preset, DEFAULT_30GB_SECTORS, PRESETS};
 use spindlesim::scsi::DriveEngine;
@@ -445,6 +445,9 @@ fn test_iscsi_discovery_login_and_rw_integrity() {
             ],
         );
         assert_ne!(&lbhs[14..16], &[0, 0], "TSIH should be non-zero in FFP");
+        let exp_cmd_sn = u32::from_be_bytes([lbhs[28], lbhs[29], lbhs[30], lbhs[31]]);
+        let max_cmd_sn = u32::from_be_bytes([lbhs[32], lbhs[33], lbhs[34], lbhs[35]]);
+        assert_eq!(max_cmd_sn, exp_cmd_sn, "single-queue IDE drive should advertise 1-command window");
 
         // TEST UNIT READY
         let (st, _) = client.scsi_read_cmd([0u8; 16], 0);
@@ -457,6 +460,7 @@ fn test_iscsi_discovery_login_and_rw_integrity() {
         let (st, inq) = client.scsi_read_cmd(inq_cdb, 36);
         assert_eq!(st, 0);
         assert_eq!(&inq[8..16], b"MAXTOR  ");
+        assert_eq!(inq[7] & 0x02, 0, "CmdQue bit should be cleared for single-queue IDE drive");
 
         // READ CAPACITY (10)
         let mut rc10 = [0u8; 16];
@@ -580,4 +584,213 @@ fn test_mechanical_delay_enforced_over_iscsi() {
     shutdown.store(true, Ordering::SeqCst);
     handle.join().unwrap();
     let _ = std::fs::remove_file(&disk_path);
+}
+
+#[test]
+fn test_iscsi_nop_out_mid_multi_pdu_write() {
+    let disk_path = temp_path("iscsi_nop_write.img");
+    let preset = find_preset("quantum-fireball").unwrap();
+    let disk = SparseDisk::open_or_create(&disk_path, DEFAULT_30GB_SECTORS).unwrap();
+    let physics = DrivePhysics::new(preset, DEFAULT_30GB_SECTORS, None);
+    let engine = Arc::new(Mutex::new(DriveEngine::new(
+        disk,
+        physics,
+        2,
+        AudioHandle::disabled(),
+        false,
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let iqn = "iqn.2000-01.local.spindlesim:noptest".to_string();
+
+    let server = IscsiServer::bind(
+        IscsiConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            target_iqn: iqn.clone(),
+            verbose: false,
+        },
+        Arc::clone(&engine),
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    let mut client = TestIscsiClient::connect(addr);
+    client.login(
+        0,
+        3,
+        true,
+        &[
+            ("InitiatorName", "iqn.2008-04.org.virtualbox:noptest"),
+            ("TargetName", &iqn),
+            ("SessionType", "Normal"),
+            ("AuthMethod", "None"),
+        ],
+    );
+
+    // Send WRITE (10) for 16 KiB (32 sectors) with 4 KiB immediate so the target issues R2T.
+    let payload: Vec<u8> = (0..(32 * 512)).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+    let write_itt = client.itt;
+    client.itt += 1;
+    let mut w10 = [0u8; 16];
+    w10[0] = 0x2A;
+    w10[2..6].copy_from_slice(&2048u32.to_be_bytes());
+    w10[7..9].copy_from_slice(&32u16.to_be_bytes());
+
+    let mut cmd_bhs = [0u8; 48];
+    cmd_bhs[0] = 0x01; // SCSI Command
+    cmd_bhs[1] = 0x80 | 0x20; // F | W
+    cmd_bhs[16..20].copy_from_slice(&write_itt.to_be_bytes());
+    cmd_bhs[20..24].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    cmd_bhs[24..28].copy_from_slice(&client.cmd_sn.to_be_bytes());
+    client.cmd_sn += 1;
+    cmd_bhs[32..48].copy_from_slice(&w10);
+    client.send_pdu(&mut cmd_bhs, &payload[..4096]);
+
+    // Receive R2T for remaining 12 KiB.
+    let (r2t_bhs, _) = client.recv_pdu();
+    assert_eq!(r2t_bhs[0] & 0x3F, 0x31, "expected R2T");
+    let ttt = [r2t_bhs[20], r2t_bhs[21], r2t_bhs[22], r2t_bhs[23]];
+    let off = u32::from_be_bytes([r2t_bhs[40], r2t_bhs[41], r2t_bhs[42], r2t_bhs[43]]) as usize;
+    let len = u32::from_be_bytes([r2t_bhs[44], r2t_bhs[45], r2t_bhs[46], r2t_bhs[47]]) as usize;
+    assert_eq!(off, 4096);
+    assert_eq!(len, payload.len() - 4096);
+
+    // Interleave an immediate NOP-Out keepalive BEFORE sending the R2T Data-Out PDU.
+    let nop_itt = client.itt;
+    client.itt += 1;
+    let mut nop_bhs = [0u8; 48];
+    nop_bhs[0] = 0x40; // Immediate | NOP-Out
+    nop_bhs[1] = 0x80;
+    nop_bhs[16..20].copy_from_slice(&nop_itt.to_be_bytes());
+    nop_bhs[20..24].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+    nop_bhs[24..28].copy_from_slice(&client.cmd_sn.to_be_bytes());
+    client.send_pdu(&mut nop_bhs, b"ping");
+
+    let (nop_in_bhs, nop_in_data) = client.recv_pdu();
+    assert_eq!(nop_in_bhs[0] & 0x3F, 0x20, "expected NOP-In response mid-write");
+    assert_eq!(&nop_in_bhs[16..20], &nop_itt.to_be_bytes());
+    assert_eq!(nop_in_data, b"ping");
+
+    // Now send the R2T Data-Out payload and confirm write succeeds cleanly.
+    let mut dout_bhs = [0u8; 48];
+    dout_bhs[0] = 0x05; // Data-Out
+    dout_bhs[1] = 0x80; // Final
+    dout_bhs[16..20].copy_from_slice(&write_itt.to_be_bytes());
+    dout_bhs[20..24].copy_from_slice(&ttt);
+    dout_bhs[40..44].copy_from_slice(&(off as u32).to_be_bytes());
+    client.send_pdu(&mut dout_bhs, &payload[off..off + len]);
+
+    let (resp_bhs, _) = client.recv_pdu();
+    assert_eq!(resp_bhs[0] & 0x3F, 0x21, "expected SCSI Response after R2T Data-Out");
+    assert_eq!(resp_bhs[3], 0x00, "expected GOOD status");
+
+    // Read back and verify byte-for-byte integrity.
+    let mut r10 = [0u8; 16];
+    r10[0] = 0x28;
+    r10[2..6].copy_from_slice(&2048u32.to_be_bytes());
+    r10[7..9].copy_from_slice(&32u16.to_be_bytes());
+    let (st, readback) = client.scsi_read_cmd(r10, payload.len());
+    assert_eq!(st, 0);
+    assert_eq!(readback, payload);
+
+    client.logout();
+    shutdown.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_file(&disk_path);
+}
+
+#[test]
+fn test_iscsi_zero_expected_transfer_length_no_hang() {
+    let disk_path = temp_path("iscsi_zero_edtl.img");
+    let preset = find_preset("ibm-deskstar-75gxp").unwrap();
+    let disk = SparseDisk::open_or_create(&disk_path, DEFAULT_30GB_SECTORS).unwrap();
+    let physics = DrivePhysics::new(preset, DEFAULT_30GB_SECTORS, None);
+    let engine = Arc::new(Mutex::new(DriveEngine::new(
+        disk,
+        physics,
+        2,
+        AudioHandle::disabled(),
+        false,
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let iqn = "iqn.2000-01.local.spindlesim:zeroedtl".to_string();
+
+    let server = IscsiServer::bind(
+        IscsiConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            target_iqn: iqn.clone(),
+            verbose: false,
+        },
+        Arc::clone(&engine),
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    let mut client = TestIscsiClient::connect(addr);
+    client.login(
+        0,
+        3,
+        true,
+        &[
+            ("InitiatorName", "iqn.2008-04.org.virtualbox:zeroedtl"),
+            ("TargetName", &iqn),
+            ("SessionType", "Normal"),
+            ("AuthMethod", "None"),
+        ],
+    );
+
+    // Send INQUIRY requesting 36 bytes in CDB, but with ExpectedDataTransferLength == 0 in iSCSI BHS.
+    let mut inq_cdb = [0u8; 16];
+    inq_cdb[0] = 0x12;
+    inq_cdb[4] = 36;
+
+    let mut bhs = [0u8; 48];
+    bhs[0] = 0x01;
+    bhs[1] = 0x80; // F=1, R=0, W=0
+    bhs[16..20].copy_from_slice(&client.itt.to_be_bytes());
+    client.itt += 1;
+    bhs[20..24].copy_from_slice(&0u32.to_be_bytes()); // ExpectedDataTransferLength = 0
+    bhs[24..28].copy_from_slice(&client.cmd_sn.to_be_bytes());
+    client.cmd_sn += 1;
+    bhs[32..48].copy_from_slice(&inq_cdb);
+    client.send_pdu(&mut bhs, &[]);
+
+    let (resp_bhs, _) = client.recv_pdu();
+    assert_eq!(resp_bhs[0] & 0x3F, 0x21, "expected SCSI Response PDU, not a hang");
+    assert_eq!(resp_bhs[3], 0x00, "expected STATUS_GOOD");
+    assert_ne!(resp_bhs[1] & 0x04, 0, "expected Residual Overflow (O) bit set");
+    let residual = u32::from_be_bytes([resp_bhs[44], resp_bhs[45], resp_bhs[46], resp_bhs[47]]);
+    assert_eq!(residual, 36, "expected ResidualCount == 36");
+
+    client.logout();
+    shutdown.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_file(&disk_path);
+}
+
+#[test]
+fn test_ipv6_target_portal_formatting() {
+    assert_eq!(
+        format_target_portal("127.0.0.1:3260".parse().unwrap()),
+        "127.0.0.1:3260"
+    );
+    assert_eq!(
+        format_target_portal("0.0.0.0:3260".parse().unwrap()),
+        "127.0.0.1:3260"
+    );
+    assert_eq!(
+        format_target_portal("[::1]:3260".parse().unwrap()),
+        "[::1]:3260"
+    );
+    assert_eq!(
+        format_target_portal("[::]:3260".parse().unwrap()),
+        "[::1]:3260"
+    );
+    assert_eq!(
+        format_target_portal("[fe80::1]:3260".parse().unwrap()),
+        "[fe80::1]:3260"
+    );
 }
