@@ -1,0 +1,7 @@
+/target
+*.img
+*.raw
+*.wav
+*.vdi
+*.vmdk
+.DS_Store

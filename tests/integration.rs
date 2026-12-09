@@ -1,0 +1,583 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use spindlesim::audio::{render_demo_wav, AudioHandle, HddSynth};
+use spindlesim::iscsi::{IscsiConfig, IscsiServer};
+use spindlesim::physics::{DrivePhysics, MechanicalEvent, SpindleState, ZbrGeometry};
+use spindlesim::presets::{find_preset, DEFAULT_30GB_SECTORS, PRESETS};
+use spindlesim::scsi::DriveEngine;
+use spindlesim::storage::{SparseDisk, SECTOR_SIZE};
+
+fn temp_path(name: &str) -> std::path::PathBuf {
+    let mut p = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    p.push(format!("spindlesim_{name}_{nanos}"));
+    p
+}
+
+#[test]
+fn test_zbr_geometry_all_presets() {
+    for preset in PRESETS {
+        let geom = ZbrGeometry::build(preset, DEFAULT_30GB_SECTORS, preset.rpm);
+        assert_eq!(geom.zones.len(), preset.zbr_zones);
+        assert!(geom.zones.first().unwrap().sectors_per_track > geom.zones.last().unwrap().sectors_per_track);
+        assert!(geom.zones.first().unwrap().transfer_rate_bps > geom.zones.last().unwrap().transfer_rate_bps);
+
+        let outer = geom.lba_to_chs(0);
+        assert_eq!(outer.zone, 0);
+        assert_eq!(outer.cylinder, 0);
+        assert_eq!(outer.head, 0);
+        assert_eq!(outer.sector, 0);
+
+        let mid = geom.lba_to_chs(DEFAULT_30GB_SECTORS / 2);
+        let inner = geom.lba_to_chs(DEFAULT_30GB_SECTORS - 1);
+        assert!(mid.cylinder > outer.cylinder);
+        assert!(inner.cylinder > mid.cylinder);
+        assert_eq!(inner.zone, geom.zones.len() - 1);
+    }
+}
+
+#[test]
+fn test_seek_curve_and_rotational_physics() {
+    let preset = find_preset("quantum-fireball").unwrap();
+    let mut phys = DrivePhysics::new(preset.clone(), DEFAULT_30GB_SECTORS, None);
+    phys.set_simulated_clock(0.0);
+
+    // Calibrated seek curve checks.
+    let (t0, _) = phys.seek_time_ms(0);
+    let (t1, v1) = phys.seek_time_ms(1);
+    let d_avg = phys.geometry.total_cylinders / 3;
+    let (t_avg, v_avg) = phys.seek_time_ms(d_avg);
+    let d_max = phys.geometry.total_cylinders - 1;
+    let (t_full, v_full) = phys.seek_time_ms(d_max);
+
+    assert_eq!(t0, 0.0);
+    assert!((t1 - preset.track_to_track_ms).abs() < 1e-6);
+    assert!((t_avg - preset.avg_seek_ms).abs() < 0.05);
+    assert!((t_full - preset.full_stroke_ms).abs() < 0.05);
+    assert!(t1 < t_avg && t_avg < t_full);
+    assert!(v1 < v_avg && v_avg <= v_full);
+
+    // Continuous platter angle wraps cleanly at 60/RPM seconds.
+    let rev_secs = 60.0 / phys.geometry.rpm;
+    assert!((phys.platter_angle_at(0.0) - 0.0).abs() < 1e-9);
+    assert!((phys.platter_angle_at(rev_secs * 0.25) - 0.25).abs() < 1e-6);
+    assert!((phys.platter_angle_at(rev_secs * 1.5) - 0.5).abs() < 1e-6);
+
+    // Spindle state transitions + spin-up wait.
+    let mut events = Vec::new();
+    let wait = phys.spin_up(&mut events);
+    assert!((wait - preset.spin_up_secs * 1000.0).abs() < 1e-3);
+    assert!(matches!(phys.spindle_state, SpindleState::SpinningUp { .. }));
+    assert!(matches!(events[0], MechanicalEvent::SpinUp { .. }));
+
+    phys.advance_simulated_clock(preset.spin_up_secs + 0.1);
+    phys.update_spindle();
+    assert_eq!(phys.spindle_state, SpindleState::Running);
+
+    // Outer vs inner transfer rate & full-stroke seek timing.
+    events.clear();
+    let outer_io = phys.simulate_io(0, 64, &mut events);
+    assert_eq!(outer_io.spin_wait_ms, 0.0);
+    assert_eq!(outer_io.seek_ms, 0.0);
+    assert!(outer_io.rotational_ms >= 0.0 && outer_io.rotational_ms <= rev_secs * 1000.0);
+
+    events.clear();
+    let inner_io = phys.simulate_io(DEFAULT_30GB_SECTORS - 128, 64, &mut events);
+    assert!(inner_io.seek_ms > 15.0, "expected full-stroke seek > 15 ms, got {}", inner_io.seek_ms);
+    assert!(inner_io.transfer_ms > outer_io.transfer_ms, "inner zone should transfer slower than outer zone");
+    assert!(events.iter().any(|e| matches!(e, MechanicalEvent::Seek { .. })));
+
+    // Spin-down emits HeadPark and SpinDown.
+    events.clear();
+    phys.spin_down(&mut events);
+    assert!(events.iter().any(|e| matches!(e, MechanicalEvent::HeadPark)));
+    assert!(events.iter().any(|e| matches!(e, MechanicalEvent::SpinDown { .. })));
+}
+
+#[test]
+fn test_sparse_30gb_disk_creation_and_io() {
+    let path = temp_path("sparse30g.img");
+    let mut disk = SparseDisk::open_or_create(&path, DEFAULT_30GB_SECTORS).unwrap();
+    assert_eq!(disk.total_bytes(), DEFAULT_30GB_SECTORS * SECTOR_SIZE as u64);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.len(), DEFAULT_30GB_SECTORS * SECTOR_SIZE as u64);
+        // Sparse file must consume almost zero physical disk blocks before writes.
+        assert!(meta.blocks() * 512 < 1024 * 1024);
+    }
+
+    let pattern: Vec<u8> = (0..4096).map(|i| (i * 37 % 251) as u8).collect();
+    disk.write_sectors(128, &pattern).unwrap();
+    disk.write_sectors(DEFAULT_30GB_SECTORS - 16, &pattern).unwrap();
+    disk.sync().unwrap();
+
+    let mut readback = vec![0u8; 4096];
+    disk.read_sectors(128, &mut readback).unwrap();
+    assert_eq!(readback, pattern);
+    disk.read_sectors(DEFAULT_30GB_SECTORS - 16, &mut readback).unwrap();
+    assert_eq!(readback, pattern);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_audio_synthesis_distinct_waveforms_and_wav_render() {
+    let wav_path = temp_path("demo.wav");
+    let preset = find_preset("ibm-deskstar-75gxp").unwrap();
+    let summary = render_demo_wav(&wav_path, preset.acoustic, preset.rpm, 0.9, 0.7).unwrap();
+
+    // Verify WAV file exists, has valid RIFF/WAVE header, and non-trivial PCM payload.
+    let bytes = std::fs::read(&wav_path).unwrap();
+    assert!(bytes.len() > 44 + 44100 * 2 * 8);
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[36..40], b"data");
+
+    // Verify all acoustic states are non-silent and distinct in amplitude/energy.
+    assert!(summary.spin_up_rms > 0.005, "spin-up should be audible");
+    assert!(summary.idle_rms > 0.005, "idle spindle whine should be audible");
+    assert!(
+        summary.short_seek_peak > summary.idle_peak * 1.4,
+        "short seeks ({}) should clearly stand out over idle ({})",
+        summary.short_seek_peak,
+        summary.idle_peak
+    );
+    assert!(
+        summary.long_seek_peak > summary.short_seek_peak,
+        "long seeks ({}) should hit harder than short seeks ({})",
+        summary.long_seek_peak,
+        summary.short_seek_peak
+    );
+    assert!(
+        summary.spin_down_peak > summary.idle_peak * 1.5,
+        "head-park clunk ({}) should be distinct on spin-down",
+        summary.spin_down_peak
+    );
+
+    // Also verify spindle decays to silence after spin-down finishes.
+    let mut synth = HddSynth::new(44_100.0, preset.acoustic, 0.9, 0.7);
+    synth.apply_event(MechanicalEvent::SpinUp {
+        target_rpm: 7200.0,
+        duration_secs: 0.2,
+    });
+    for _ in 0..15_000 {
+        synth.next_sample();
+    }
+    assert!(synth.current_rpm() > 7000.0);
+    synth.apply_event(MechanicalEvent::SpinDown {
+        from_rpm: 7200.0,
+        duration_secs: 0.2,
+    });
+    for _ in 0..15_000 {
+        synth.next_sample();
+    }
+    assert!(synth.current_rpm() < 1.0);
+    let tail_sample = synth.next_sample().abs();
+    assert!(tail_sample < 0.001, "stopped spindle should decay to silence");
+
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+// --- Minimal RFC 3720 iSCSI client harness for end-to-end protocol testing ---
+
+struct TestIscsiClient {
+    stream: TcpStream,
+    cmd_sn: u32,
+    itt: u32,
+}
+
+impl TestIscsiClient {
+    fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        Self {
+            stream,
+            cmd_sn: 1,
+            itt: 1,
+        }
+    }
+
+    fn send_pdu(&mut self, bhs: &mut [u8; 48], data: &[u8]) {
+        let len = data.len();
+        bhs[4] = 0;
+        bhs[5] = ((len >> 16) & 0xFF) as u8;
+        bhs[6] = ((len >> 8) & 0xFF) as u8;
+        bhs[7] = (len & 0xFF) as u8;
+        self.stream.write_all(bhs).unwrap();
+        if !data.is_empty() {
+            self.stream.write_all(data).unwrap();
+            let pad = (4 - (len % 4)) % 4;
+            if pad > 0 {
+                self.stream.write_all(&[0u8; 3][..pad]).unwrap();
+            }
+        }
+    }
+
+    fn recv_pdu(&mut self) -> ([u8; 48], Vec<u8>) {
+        let mut bhs = [0u8; 48];
+        self.stream.read_exact(&mut bhs).unwrap();
+        let data_len = ((bhs[5] as usize) << 16) | ((bhs[6] as usize) << 8) | (bhs[7] as usize);
+        let mut data = vec![0u8; data_len];
+        if data_len > 0 {
+            self.stream.read_exact(&mut data).unwrap();
+            let pad = (4 - (data_len % 4)) % 4;
+            if pad > 0 {
+                let mut pad_buf = [0u8; 3];
+                self.stream.read_exact(&mut pad_buf[..pad]).unwrap();
+            }
+        }
+        (bhs, data)
+    }
+
+    fn login(&mut self, csg: u8, nsg: u8, transit: bool, kvs: &[(&str, &str)]) -> ([u8; 48], String) {
+        let mut bhs = [0u8; 48];
+        bhs[0] = 0x43; // Immediate + Login Request
+        bhs[1] = if transit { 0x80 } else { 0x00 } | ((csg & 3) << 2) | (nsg & 3);
+        bhs[8..14].copy_from_slice(&[0x00, 0x02, 0x3d, 0x01, 0x00, 0x01]);
+        bhs[16..20].copy_from_slice(&self.itt.to_be_bytes());
+        self.itt += 1;
+        bhs[24..28].copy_from_slice(&self.cmd_sn.to_be_bytes());
+
+        let mut payload = Vec::new();
+        for (k, v) in kvs {
+            payload.extend_from_slice(k.as_bytes());
+            payload.push(b'=');
+            payload.extend_from_slice(v.as_bytes());
+            payload.push(0);
+        }
+        self.send_pdu(&mut bhs, &payload);
+        let (rbhs, rdata) = self.recv_pdu();
+        assert_eq!(rbhs[0] & 0x3F, 0x23, "expected Login Response");
+        assert_eq!(rbhs[36], 0, "expected Login Success status class");
+        assert_eq!(rbhs[37], 0, "expected Login Success status detail");
+        (rbhs, String::from_utf8_lossy(&rdata).to_string())
+    }
+
+    fn text_send_targets(&mut self) -> String {
+        let mut bhs = [0u8; 48];
+        bhs[0] = 0x04; // Text Request
+        bhs[1] = 0x80; // Final
+        bhs[16..20].copy_from_slice(&self.itt.to_be_bytes());
+        self.itt += 1;
+        bhs[20..24].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        bhs[24..28].copy_from_slice(&self.cmd_sn.to_be_bytes());
+        self.cmd_sn += 1;
+        self.send_pdu(&mut bhs, b"SendTargets=All\0");
+        let (rbhs, rdata) = self.recv_pdu();
+        assert_eq!(rbhs[0] & 0x3F, 0x24, "expected Text Response");
+        String::from_utf8_lossy(&rdata).to_string()
+    }
+
+    fn scsi_read_cmd(&mut self, cdb: [u8; 16], expected_len: usize) -> (u8, Vec<u8>) {
+        let mut bhs = [0u8; 48];
+        bhs[0] = 0x01; // SCSI Command
+        bhs[1] = 0x80 | if expected_len > 0 { 0x40 } else { 0x00 }; // F | R
+        bhs[16..20].copy_from_slice(&self.itt.to_be_bytes());
+        self.itt += 1;
+        bhs[20..24].copy_from_slice(&(expected_len as u32).to_be_bytes());
+        bhs[24..28].copy_from_slice(&self.cmd_sn.to_be_bytes());
+        self.cmd_sn += 1;
+        bhs[32..48].copy_from_slice(&cdb);
+        self.send_pdu(&mut bhs, &[]);
+
+        let mut out = Vec::new();
+        loop {
+            let (rbhs, rdata) = self.recv_pdu();
+            match rbhs[0] & 0x3F {
+                0x25 => {
+                    out.extend_from_slice(&rdata);
+                    if (rbhs[1] & 0x01) != 0 {
+                        return (rbhs[3], out);
+                    }
+                }
+                0x21 => return (rbhs[3], out),
+                other => panic!("unexpected PDU opcode 0x{other:02x}"),
+            }
+        }
+    }
+
+    fn scsi_write_cmd(&mut self, cdb: [u8; 16], data: &[u8], send_immediate: usize) -> u8 {
+        let imm = send_immediate.min(data.len());
+        let itt = self.itt;
+        self.itt += 1;
+
+        let mut bhs = [0u8; 48];
+        bhs[0] = 0x01; // SCSI Command
+        bhs[1] = 0x80 | 0x20; // F | W
+        bhs[16..20].copy_from_slice(&itt.to_be_bytes());
+        bhs[20..24].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        bhs[24..28].copy_from_slice(&self.cmd_sn.to_be_bytes());
+        self.cmd_sn += 1;
+        bhs[32..48].copy_from_slice(&cdb);
+        self.send_pdu(&mut bhs, &data[..imm]);
+
+        loop {
+            let (rbhs, _rdata) = self.recv_pdu();
+            match rbhs[0] & 0x3F {
+                0x31 => {
+                    // R2T: send requested slice via Data-Out PDU.
+                    let ttt = &rbhs[20..24];
+                    let off = u32::from_be_bytes([rbhs[40], rbhs[41], rbhs[42], rbhs[43]]) as usize;
+                    let len = u32::from_be_bytes([rbhs[44], rbhs[45], rbhs[46], rbhs[47]]) as usize;
+                    let mut dbhs = [0u8; 48];
+                    dbhs[0] = 0x05; // Data-Out
+                    dbhs[1] = 0x80; // Final
+                    dbhs[16..20].copy_from_slice(&itt.to_be_bytes());
+                    dbhs[20..24].copy_from_slice(ttt);
+                    dbhs[40..44].copy_from_slice(&(off as u32).to_be_bytes());
+                    self.send_pdu(&mut dbhs, &data[off..off + len]);
+                }
+                0x21 => return rbhs[3],
+                other => panic!("unexpected opcode 0x{other:02x} during write"),
+            }
+        }
+    }
+
+    fn logout(&mut self) {
+        let mut bhs = [0u8; 48];
+        bhs[0] = 0x46; // Immediate + Logout
+        bhs[1] = 0x80;
+        bhs[16..20].copy_from_slice(&self.itt.to_be_bytes());
+        self.itt += 1;
+        bhs[24..28].copy_from_slice(&self.cmd_sn.to_be_bytes());
+        self.send_pdu(&mut bhs, &[]);
+        let (rbhs, _) = self.recv_pdu();
+        assert_eq!(rbhs[0] & 0x3F, 0x26);
+        assert_eq!(rbhs[2], 0);
+    }
+}
+
+#[test]
+fn test_iscsi_discovery_login_and_rw_integrity() {
+    let disk_path = temp_path("iscsi_test.img");
+    let preset = find_preset("maxtor-diamondmax").unwrap();
+    let disk = SparseDisk::open_or_create(&disk_path, DEFAULT_30GB_SECTORS).unwrap();
+    let physics = DrivePhysics::new(preset, DEFAULT_30GB_SECTORS, None);
+    let engine = Arc::new(Mutex::new(DriveEngine::new(
+        disk,
+        physics,
+        2,
+        AudioHandle::disabled(),
+        false, // disable delay for fast protocol integrity test
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let iqn = "iqn.2000-01.local.spindlesim:test0".to_string();
+
+    let server = IscsiServer::bind(
+        IscsiConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            target_iqn: iqn.clone(),
+            verbose: false,
+        },
+        Arc::clone(&engine),
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    // 1. Discovery session + SendTargets=All.
+    {
+        let mut disc = TestIscsiClient::connect(addr);
+        disc.login(
+            0,
+            1,
+            true,
+            &[
+                ("InitiatorName", "iqn.2008-04.org.virtualbox:test"),
+                ("SessionType", "Discovery"),
+                ("AuthMethod", "None"),
+            ],
+        );
+        disc.login(
+            1,
+            3,
+            true,
+            &[
+                ("HeaderDigest", "None"),
+                ("DataDigest", "None"),
+                ("MaxRecvDataSegmentLength", "65536"),
+            ],
+        );
+        let targets = disc.text_send_targets();
+        assert!(targets.contains(&format!("TargetName={iqn}")));
+        assert!(targets.contains("TargetAddress=127.0.0.1:"));
+        disc.logout();
+    }
+
+    // 2. Normal session: INQUIRY, READ CAPACITY 10/16, MODE SENSE, WRITE (immediate + R2T), SYNC, READ.
+    {
+        let mut client = TestIscsiClient::connect(addr);
+        client.login(
+            0,
+            1,
+            true,
+            &[
+                ("InitiatorName", "iqn.2008-04.org.virtualbox:test"),
+                ("TargetName", &iqn),
+                ("SessionType", "Normal"),
+                ("AuthMethod", "None"),
+            ],
+        );
+        let (lbhs, _) = client.login(
+            1,
+            3,
+            true,
+            &[
+                ("HeaderDigest", "None"),
+                ("DataDigest", "None"),
+                ("InitialR2T", "Yes"),
+                ("ImmediateData", "Yes"),
+                ("MaxRecvDataSegmentLength", "8192"),
+                ("MaxBurstLength", "65536"),
+            ],
+        );
+        assert_ne!(&lbhs[14..16], &[0, 0], "TSIH should be non-zero in FFP");
+
+        // TEST UNIT READY
+        let (st, _) = client.scsi_read_cmd([0u8; 16], 0);
+        assert_eq!(st, 0);
+
+        // INQUIRY (standard)
+        let mut inq_cdb = [0u8; 16];
+        inq_cdb[0] = 0x12;
+        inq_cdb[4] = 36;
+        let (st, inq) = client.scsi_read_cmd(inq_cdb, 36);
+        assert_eq!(st, 0);
+        assert_eq!(&inq[8..16], b"MAXTOR  ");
+
+        // READ CAPACITY (10)
+        let mut rc10 = [0u8; 16];
+        rc10[0] = 0x25;
+        let (st, cap10) = client.scsi_read_cmd(rc10, 8);
+        assert_eq!(st, 0);
+        let last_lba = u32::from_be_bytes([cap10[0], cap10[1], cap10[2], cap10[3]]) as u64;
+        let blk_size = u32::from_be_bytes([cap10[4], cap10[5], cap10[6], cap10[7]]);
+        assert_eq!(last_lba, DEFAULT_30GB_SECTORS - 1);
+        assert_eq!(blk_size, 512);
+
+        // MODE SENSE (6)
+        let mut ms6 = [0u8; 16];
+        ms6[0] = 0x1A;
+        ms6[2] = 0x3F;
+        ms6[4] = 192;
+        let (st, mode_data) = client.scsi_read_cmd(ms6, 192);
+        assert_eq!(st, 0);
+        assert!(mode_data.len() >= 4);
+
+        // WRITE (10) 24 KiB (48 sectors) with 4 KiB immediate + 20 KiB via R2T!
+        let payload: Vec<u8> = (0..(48 * 512)).map(|i| ((i * 13 + 7) % 256) as u8).collect();
+        let mut w10 = [0u8; 16];
+        w10[0] = 0x2A;
+        w10[2..6].copy_from_slice(&1024u32.to_be_bytes());
+        w10[7..9].copy_from_slice(&48u16.to_be_bytes());
+        let st = client.scsi_write_cmd(w10, &payload, 4096);
+        assert_eq!(st, 0);
+
+        // SYNCHRONIZE CACHE (10)
+        let mut sync_cdb = [0u8; 16];
+        sync_cdb[0] = 0x35;
+        let (st, _) = client.scsi_read_cmd(sync_cdb, 0);
+        assert_eq!(st, 0);
+
+        // READ (10) 24 KiB back across multiple 8 KiB Data-In PDUs!
+        let mut r10 = [0u8; 16];
+        r10[0] = 0x28;
+        r10[2..6].copy_from_slice(&1024u32.to_be_bytes());
+        r10[7..9].copy_from_slice(&48u16.to_be_bytes());
+        let (st, read_back) = client.scsi_read_cmd(r10, payload.len());
+        assert_eq!(st, 0);
+        assert_eq!(read_back, payload);
+
+        client.logout();
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_file(&disk_path);
+}
+
+#[test]
+fn test_mechanical_delay_enforced_over_iscsi() {
+    let disk_path = temp_path("iscsi_delay.img");
+    let mut preset = find_preset("wd-caviar").unwrap();
+    preset.spin_up_secs = 0.05; // Keep test fast while still testing real seek delay.
+    let disk = SparseDisk::open_or_create(&disk_path, DEFAULT_30GB_SECTORS).unwrap();
+    let physics = DrivePhysics::new(preset, DEFAULT_30GB_SECTORS, None);
+    let engine = Arc::new(Mutex::new(DriveEngine::new(
+        disk,
+        physics,
+        0, // cache disabled to measure pure mechanical seek delay
+        AudioHandle::disabled(),
+        true,
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let iqn = "iqn.2000-01.local.spindlesim:delay0".to_string();
+
+    let server = IscsiServer::bind(
+        IscsiConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            target_iqn: iqn.clone(),
+            verbose: false,
+        },
+        Arc::clone(&engine),
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    let mut client = TestIscsiClient::connect(addr);
+    client.login(
+        0,
+        3,
+        true,
+        &[
+            ("InitiatorName", "iqn.2008-04.org.virtualbox:delaytest"),
+            ("TargetName", &iqn),
+            ("SessionType", "Normal"),
+            ("AuthMethod", "None"),
+        ],
+    );
+    thread::sleep(Duration::from_millis(70));
+
+    // Read outer track (LBA 0), then seek full-stroke to inner track (last cylinder).
+    let mut r_outer = [0u8; 16];
+    r_outer[0] = 0x28;
+    r_outer[8] = 1;
+    let (st, _) = client.scsi_read_cmd(r_outer, 512);
+    assert_eq!(st, 0);
+
+    let mut r_inner = [0u8; 16];
+    r_inner[0] = 0x28;
+    r_inner[2..6].copy_from_slice(&((DEFAULT_30GB_SECTORS - 8) as u32).to_be_bytes());
+    r_inner[8] = 1;
+
+    let start = Instant::now();
+    let (st, _) = client.scsi_read_cmd(r_inner, 512);
+    let elapsed = start.elapsed();
+    assert_eq!(st, 0);
+    // WD Caviar full-stroke seek is ~21.5 ms + rotational latency.
+    assert!(
+        elapsed >= Duration::from_millis(18),
+        "expected full-stroke mechanical delay >= 18ms, measured {:?}",
+        elapsed
+    );
+
+    client.logout();
+    shutdown.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_file(&disk_path);
+}

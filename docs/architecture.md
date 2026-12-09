@@ -1,0 +1,54 @@
+# Architecture
+
+`spindlesim` is structured as a single-binary pipeline that sits between a virtual machine's storage controller (via local iSCSI) and a sparse backing file on the host.
+
+```
+VirtualBox VM (Windows XP, PIIX4 IDE)
+        │  iSCSI over TCP (127.0.0.1:3260)
+        ▼
+  iscsi.rs (RFC 3720 target)
+        │  SCSI CDB + Data-Out
+        ▼
+  scsi.rs (DriveEngine: SCSI commands + optional 2 MiB LRU cache)
+        ├──► storage.rs (30 GB sparse file)
+        └──► physics.rs (ZBR geometry, seek curve, platter angle, spindle state)
+                │  MechanicalEvent (lock-free channel)
+                ▼
+          audio.rs (HddSynth DSP -> cpal speakers / WAV recorder)
+```
+
+## 1. Zoned Bit Recording (ZBR) Geometry
+
+Real 2000-era IDE hard drives divide the platter radius into radial zones so outer tracks (longer circumference) hold more 512-byte sectors per track than inner tracks:
+
+- `ZbrGeometry::build` computes outer and inner sectors-per-track from each preset's sustained outer/inner transfer rates and RPM, then constructs 16 radial zones covering the full capacity (`58,605,120` sectors by default).
+- `lba_to_chs(lba)` binary-searches the zone table and returns `(zone, cylinder, head, sector, sectors_per_track)`.
+- Low LBAs (boot sector, Windows XP `C:\WINDOWS` system files) sit on the fast outer cylinders; high LBAs sit on slower inner cylinders.
+
+## 2. Mechanical Timing Model
+
+Every physical media access computes four independent time components:
+
+1. **Spindle wait**: if the drive is stopped or spinning up, I/O waits for the remaining spin-up time before the head accesses media.
+2. **Non-linear seek curve**:
+   - `d = 0`: `0 ms` (plus `head_switch_ms` if switching heads on the same cylinder).
+   - `d = 1`: exact `track_to_track_ms`.
+   - `1 < d <= knee` (`knee = 0.25 * total_cylinders`): acceleration-limited `t_track + a * (sqrt(d) - 1)`.
+   - `d > knee`: velocity-limited linear coast `t(knee) + c * (d - knee)`.
+   - Coefficients `(a, c)` are solved analytically so the curve hits `track_to_track_ms`, `avg_seek_ms` at `C/3`, and `full_stroke_ms` at `C - 1`.
+3. **Rotational latency**:
+   - The platter angle `theta(t) = (t * RPM / 60) mod 1` advances continuously in real time between commands.
+   - At head arrival time `t_now + spin_wait + seek + head_switch`, the angular distance to the skewed target sector gives exact rotational latency in `[0, 60000 / RPM)` ms.
+4. **Zone transfer time**:
+   - Computed from the target zone's sustained media rate, plus intra-transfer head switches and single-track steps when a transfer crosses track/cylinder boundaries.
+
+Because a real IDE drive has a single actuator arm, the iSCSI server holds the `DriveEngine` lock for the simulated mechanical delay (`TCP_NODELAY` enabled) before returning the SCSI response, so concurrent OS I/O serializes realistically.
+
+## 3. Real-Time Audio Synthesizer
+
+`HddSynth` runs inside the `cpal` audio callback (or offline WAV renderer) and receives `MechanicalEvent` messages over a non-blocking `crossbeam-channel`:
+
+- **Spindle & ball-bearing model**: tracks instantaneous RPM along an asymptotic spin-up/spin-down ramp, synthesizing 3-phase motor harmonics (`1x`, `2x`, `4x` fundamental), twin ball-bearing whine harmonics with subtle rotational AM, bandpass-filtered low-frequency bearing rumble, high-frequency airflow hiss, and a chassis resonance swell around ~2800 RPM during spin transitions.
+- **Actuator seek voices**: a 32-voice polyphonic transient engine models each seek as an acceleration impulse at `t = 0` followed (for multi-track seeks) by a braking/settle clack at `0.72 * seek_duration_ms`. Body frequency, click brightness, decay time, and amplitude scale continuously with seek distance and peak actuator velocity, with ±6% deterministic per-seek pitch jitter so rapid seeks sound organic.
+- **Head-park clunk**: triggered on spin-down (`START STOP UNIT` stop or `Ctrl+C`), combining a low chassis thud with a crisp latch snap.
+- **Output stage**: separate `--spindle-volume` and master `--volume` controls followed by `tanh` soft-clipping.

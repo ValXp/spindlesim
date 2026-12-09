@@ -1,0 +1,865 @@
+use std::f32::consts::TAU;
+use std::fs::File;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::physics::MechanicalEvent;
+use crate::presets::AcousticProfile;
+
+/// Fast deterministic xorshift32 PRNG for audio-thread noise and subtle per-seek variation.
+struct FastRng(u32);
+
+impl FastRng {
+    fn new(seed: u32) -> Self {
+        Self(seed.max(1))
+    }
+
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+
+    /// Uniform float in `[-1.0, 1.0]`.
+    #[inline]
+    fn next_bipolar(&mut self) -> f32 {
+        (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+}
+
+/// Simple 2-pole resonant bandpass filter (Chamberlin SVF) for chassis and bearing coloration.
+struct SvfFilter {
+    low: f32,
+    band: f32,
+}
+
+impl SvfFilter {
+    fn new() -> Self {
+        Self {
+            low: 0.0,
+            band: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process_bandpass(&mut self, input: f32, freq_hz: f32, q: f32, sample_rate: f32) -> f32 {
+        let f = (2.0 * (std::f32::consts::PI * freq_hz / sample_rate).sin()).clamp(0.001, 0.95);
+        let damp = (1.0 / q.max(0.5)).clamp(0.05, 2.0);
+        let high = input - self.low - damp * self.band;
+        self.band += f * high;
+        self.low += f * self.band;
+        self.band
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SpindleRamp {
+    Idle {
+        rpm: f32,
+    },
+    Ramping {
+        start_rpm: f32,
+        target_rpm: f32,
+        elapsed: f32,
+        duration: f32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct TransientVoice {
+    active: bool,
+    delay_samples: u32,
+    age_samples: u32,
+    total_samples: u32,
+    amp: f32,
+    body_hz: f32,
+    click_hz: f32,
+    body_decay: f32,
+    click_decay: f32,
+    noise_mix: f32,
+    phase_body: f32,
+    phase_click: f32,
+}
+
+impl TransientVoice {
+    const EMPTY: Self = Self {
+        active: false,
+        delay_samples: 0,
+        age_samples: 0,
+        total_samples: 0,
+        amp: 0.0,
+        body_hz: 500.0,
+        click_hz: 2200.0,
+        body_decay: 180.0,
+        click_decay: 700.0,
+        noise_mix: 0.4,
+        phase_body: 0.0,
+        phase_click: 0.0,
+    };
+}
+
+/// Pure DSP hard-drive sound synthesizer (no I/O, real-time safe).
+pub struct HddSynth {
+    sample_rate: f32,
+    profile: AcousticProfile,
+    master_volume: f32,
+    spindle_volume: f32,
+    spindle: SpindleRamp,
+    phase_fund: f32,
+    phase_whine1: f32,
+    phase_whine2: f32,
+    rumble_svf: SvfFilter,
+    hiss_svf: SvfFilter,
+    rng: FastRng,
+    voices: [TransientVoice; 32],
+    next_voice: usize,
+}
+
+impl HddSynth {
+    pub fn new(
+        sample_rate: f32,
+        profile: AcousticProfile,
+        master_volume: f32,
+        spindle_volume: f32,
+    ) -> Self {
+        Self {
+            sample_rate: sample_rate.max(8000.0),
+            profile,
+            master_volume: master_volume.clamp(0.0, 2.0),
+            spindle_volume: spindle_volume.clamp(0.0, 2.0),
+            spindle: SpindleRamp::Idle { rpm: 0.0 },
+            phase_fund: 0.0,
+            phase_whine1: 0.0,
+            phase_whine2: 0.0,
+            rumble_svf: SvfFilter::new(),
+            hiss_svf: SvfFilter::new(),
+            rng: FastRng::new(0x5A17_C0DE),
+            voices: [TransientVoice::EMPTY; 32],
+            next_voice: 0,
+        }
+    }
+
+    pub fn current_rpm(&self) -> f32 {
+        match self.spindle {
+            SpindleRamp::Idle { rpm } => rpm,
+            SpindleRamp::Ramping {
+                start_rpm,
+                target_rpm,
+                elapsed,
+                duration,
+            } => {
+                let u = (elapsed / duration.max(0.01)).clamp(0.0, 1.0);
+                // Smooth asymptotic spin curve (fast initial torque, gentle approach to target RPM).
+                let shaped = if target_rpm >= start_rpm {
+                    1.0 - (1.0 - u).powf(2.2)
+                } else {
+                    u.powf(1.4)
+                };
+                start_rpm + (target_rpm - start_rpm) * shaped
+            }
+        }
+    }
+
+    pub fn apply_event(&mut self, event: MechanicalEvent) {
+        match event {
+            MechanicalEvent::SpinUp {
+                target_rpm,
+                duration_secs,
+            } => {
+                let cur = self.current_rpm();
+                self.spindle = SpindleRamp::Ramping {
+                    start_rpm: cur,
+                    target_rpm: target_rpm as f32,
+                    elapsed: 0.0,
+                    duration: duration_secs.max(0.1) as f32,
+                };
+                // Subtle brushless motor startup pulse + unpark click near full speed.
+                self.spawn_voice(TransientVoice {
+                    active: true,
+                    delay_samples: 0,
+                    age_samples: 0,
+                    total_samples: (self.sample_rate * 0.045) as u32,
+                    amp: 0.28 * self.profile.seek_gain,
+                    body_hz: 160.0,
+                    click_hz: 950.0,
+                    body_decay: 55.0,
+                    click_decay: 260.0,
+                    noise_mix: 0.35,
+                    phase_body: 0.0,
+                    phase_click: 0.0,
+                });
+                let unpark_delay = (self.sample_rate * (duration_secs as f32 * 0.85)) as u32;
+                self.spawn_voice(TransientVoice {
+                    active: true,
+                    delay_samples: unpark_delay,
+                    age_samples: 0,
+                    total_samples: (self.sample_rate * 0.028) as u32,
+                    amp: 0.36 * self.profile.seek_gain,
+                    body_hz: self.profile.seek_body_hz * 0.9,
+                    click_hz: self.profile.seek_click_hz * 0.95,
+                    body_decay: 140.0,
+                    click_decay: 520.0,
+                    noise_mix: 0.35,
+                    phase_body: 0.0,
+                    phase_click: 0.0,
+                });
+            }
+            MechanicalEvent::SpinDown {
+                from_rpm,
+                duration_secs,
+            } => {
+                let cur = self.current_rpm().max(from_rpm as f32 * 0.2);
+                self.spindle = SpindleRamp::Ramping {
+                    start_rpm: cur,
+                    target_rpm: 0.0,
+                    elapsed: 0.0,
+                    duration: duration_secs.max(0.1) as f32,
+                };
+            }
+            MechanicalEvent::Seek {
+                distance_cylinders: _,
+                distance_fraction,
+                duration_ms,
+                velocity_norm,
+            } => {
+                let jitter = 1.0 + self.rng.next_bipolar() * 0.06;
+                let dist = distance_fraction.clamp(0.0, 1.0);
+                let vel = velocity_norm.clamp(0.1, 1.0);
+                let damp = self.profile.seek_damping;
+
+                // Short seeks produce crisp light ticks; long seeks produce deeper resonant clacks.
+                let body_scale = 1.18 - 0.50 * dist.sqrt();
+                let click_scale = 1.12 - 0.28 * dist.sqrt();
+                let base_amp = (0.24 + 0.58 * vel) * self.profile.seek_gain;
+
+                // Acceleration impulse (start of seek).
+                let accel_dur = (0.008 + 0.018 * dist.sqrt()) * self.sample_rate;
+                self.spawn_voice(TransientVoice {
+                    active: true,
+                    delay_samples: 0,
+                    age_samples: 0,
+                    total_samples: accel_dur as u32,
+                    amp: base_amp,
+                    body_hz: self.profile.seek_body_hz * body_scale * jitter,
+                    click_hz: self.profile.seek_click_hz * click_scale * jitter,
+                    body_decay: (190.0 - 95.0 * dist.sqrt()) * damp,
+                    click_decay: (780.0 - 260.0 * dist.sqrt()) * damp,
+                    noise_mix: 0.35 + 0.25 * vel,
+                    phase_body: 0.0,
+                    phase_click: 0.0,
+                });
+
+                // Deceleration / settle clack for seeks longer than a single track.
+                if duration_ms > 2.2 {
+                    let brake_delay_secs = (duration_ms * 0.00072).clamp(0.0015, 0.020);
+                    let brake_dur = (0.010 + 0.022 * dist.sqrt()) * self.sample_rate;
+                    self.spawn_voice(TransientVoice {
+                        active: true,
+                        delay_samples: (brake_delay_secs * self.sample_rate) as u32,
+                        age_samples: 0,
+                        total_samples: brake_dur as u32,
+                        amp: base_amp * (0.68 + 0.25 * dist.sqrt()),
+                        body_hz: self.profile.seek_body_hz * (body_scale * 0.82) * jitter,
+                        click_hz: self.profile.seek_click_hz * (click_scale * 0.88) * jitter,
+                        body_decay: (155.0 - 70.0 * dist.sqrt()) * damp,
+                        click_decay: (620.0 - 200.0 * dist.sqrt()) * damp,
+                        noise_mix: 0.30 + 0.20 * vel,
+                        phase_body: 0.0,
+                        phase_click: 0.0,
+                    });
+                }
+            }
+            MechanicalEvent::HeadPark => {
+                // Distinct two-stage head-park ramp clunk + latch snap.
+                self.spawn_voice(TransientVoice {
+                    active: true,
+                    delay_samples: 0,
+                    age_samples: 0,
+                    total_samples: (self.sample_rate * 0.055) as u32,
+                    amp: 0.78 * self.profile.seek_gain,
+                    body_hz: 245.0,
+                    click_hz: 1450.0,
+                    body_decay: 65.0,
+                    click_decay: 290.0,
+                    noise_mix: 0.45,
+                    phase_body: 0.0,
+                    phase_click: 0.0,
+                });
+                self.spawn_voice(TransientVoice {
+                    active: true,
+                    delay_samples: (self.sample_rate * 0.018) as u32,
+                    age_samples: 0,
+                    total_samples: (self.sample_rate * 0.032) as u32,
+                    amp: 0.52 * self.profile.seek_gain,
+                    body_hz: 620.0,
+                    click_hz: 2300.0,
+                    body_decay: 130.0,
+                    click_decay: 520.0,
+                    noise_mix: 0.30,
+                    phase_body: 0.0,
+                    phase_click: 0.0,
+                });
+            }
+        }
+    }
+
+    fn spawn_voice(&mut self, voice: TransientVoice) {
+        self.voices[self.next_voice] = voice;
+        self.next_voice = (self.next_voice + 1) % self.voices.len();
+    }
+
+    /// Generate the next mono sample in `[-1.0, 1.0]`.
+    pub fn next_sample(&mut self) -> f32 {
+        let dt = 1.0 / self.sample_rate;
+
+        // Advance spindle ramp.
+        let rpm = match &mut self.spindle {
+            SpindleRamp::Idle { rpm } => *rpm,
+            SpindleRamp::Ramping {
+                start_rpm,
+                target_rpm,
+                elapsed,
+                duration,
+            } => {
+                *elapsed += dt;
+                if *elapsed >= *duration {
+                    let final_rpm = *target_rpm;
+                    self.spindle = SpindleRamp::Idle { rpm: final_rpm };
+                    final_rpm
+                } else {
+                    let u = (*elapsed / *duration).clamp(0.0, 1.0);
+                    let shaped = if *target_rpm >= *start_rpm {
+                        1.0 - (1.0 - u).powf(2.2)
+                    } else {
+                        u.powf(1.4)
+                    };
+                    *start_rpm + (*target_rpm - *start_rpm) * shaped
+                }
+            }
+        };
+
+        let mut mix = 0.0f32;
+        let white = self.rng.next_bipolar();
+
+        // 1. Continuous spindle motor + ball-bearing whine & rumble.
+        if rpm > 5.0 {
+            let f0 = rpm / 60.0;
+            let rpm_norm = (rpm / 7200.0).clamp(0.0, 1.5);
+            let spin_env = (rpm / 900.0).clamp(0.0, 1.0);
+
+            self.phase_fund = (self.phase_fund + TAU * f0 * dt) % TAU;
+            self.phase_whine1 =
+                (self.phase_whine1 + TAU * f0 * self.profile.whine_harmonic * dt) % TAU;
+            self.phase_whine2 =
+                (self.phase_whine2 + TAU * f0 * self.profile.whine_harmonic_2 * dt) % TAU;
+
+            // Motor fundamental + 2nd + 4th harmonics.
+            let motor = 0.45 * self.phase_fund.sin()
+                + 0.30 * (2.0 * self.phase_fund).sin()
+                + 0.14 * (4.0 * self.phase_fund).sin();
+
+            // Ball-bearing whine with subtle rotational amplitude modulation.
+            let am = 0.88 + 0.12 * (self.phase_fund * 1.0).sin();
+            let whine =
+                (0.65 * self.phase_whine1.sin() + 0.35 * self.phase_whine2.sin()) * am;
+
+            // Low-frequency bearing rumble + high-frequency airflow hiss.
+            let rumble_freq = (95.0 + 130.0 * rpm_norm).clamp(80.0, 320.0);
+            let rumble = self
+                .rumble_svf
+                .process_bandpass(white, rumble_freq, 2.4, self.sample_rate);
+            let hiss_freq = (1800.0 + 1400.0 * rpm_norm).clamp(800.0, 4800.0);
+            let hiss = self
+                .hiss_svf
+                .process_bandpass(white, hiss_freq, 1.8, self.sample_rate);
+
+            // Slight chassis resonance swell when passing through ~2800 RPM during spin-up/down.
+            let res_bump = 1.0 + 0.45 * (-((rpm - 2800.0) / 700.0).powi(2)).exp();
+
+            let spindle_sig = spin_env
+                * (motor * 0.11 * res_bump
+                    + whine * self.profile.whine_gain * 0.32
+                    + rumble * self.profile.rumble_gain * 0.55 * res_bump
+                    + hiss * 0.045 * rpm_norm);
+
+            mix += spindle_sig * self.spindle_volume;
+        }
+
+        // 2. Polyphonic actuator seek clicks/crunches & head-park transients.
+        for v in &mut self.voices {
+            if !v.active {
+                continue;
+            }
+            if v.delay_samples > 0 {
+                v.delay_samples -= 1;
+                continue;
+            }
+            if v.age_samples >= v.total_samples {
+                v.active = false;
+                continue;
+            }
+
+            let t = v.age_samples as f32 * dt;
+            let env_body = (-t * v.body_decay).exp();
+            let env_click = (-t * v.click_decay).exp();
+
+            v.phase_body = (v.phase_body + TAU * v.body_hz * dt) % TAU;
+            v.phase_click = (v.phase_click + TAU * v.click_hz * dt) % TAU;
+
+            // Slight pitch drop on the initial impact makes mechanical clacks feel weighty.
+            let body_tone = v.phase_body.sin() * env_body;
+            let click_tone = v.phase_click.sin() * env_click;
+            let noise_burst = self.rng.next_bipolar() * env_click * v.noise_mix;
+
+            let sample = v.amp * (0.55 * body_tone + 0.35 * click_tone + noise_burst);
+            mix += sample;
+            v.age_samples += 1;
+        }
+
+        // Master gain + gentle tanh soft-clipper to prevent harsh digital clipping on rapid seeks.
+        (mix * self.master_volume).tanh()
+    }
+}
+
+/// Streaming 16-bit PCM mono WAV writer.
+pub struct WavRecorder {
+    writer: BufWriter<File>,
+    sample_rate: u32,
+    samples_written: u32,
+}
+
+impl WavRecorder {
+    pub fn create(path: impl AsRef<Path>, sample_rate: u32) -> io::Result<Self> {
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        write_wav_header(&mut writer, sample_rate, 0)?;
+        Ok(Self {
+            writer,
+            sample_rate,
+            samples_written: 0,
+        })
+    }
+
+    pub fn write_sample(&mut self, sample: f32) -> io::Result<()> {
+        let clamped = sample.clamp(-1.0, 1.0);
+        let pcm = (clamped * i16::MAX as f32).round() as i16;
+        self.writer.write_all(&pcm.to_le_bytes())?;
+        self.samples_written = self.samples_written.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn finalize(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        let data_bytes = self.samples_written.saturating_mul(2);
+        let file = self.writer.get_mut();
+        file.seek(SeekFrom::Start(0))?;
+        write_wav_header(file, self.sample_rate, data_bytes)?;
+        file.flush()
+    }
+}
+
+impl Drop for WavRecorder {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+fn write_wav_header<W: Write>(w: &mut W, sample_rate: u32, data_bytes: u32) -> io::Result<()> {
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate * 2;
+    w.write_all(b"RIFF")?;
+    w.write_all(&riff_size.to_le_bytes())?;
+    w.write_all(b"WAVE")?;
+    w.write_all(b"fmt ")?;
+    w.write_all(&16u32.to_le_bytes())?; // PCM fmt chunk size
+    w.write_all(&1u16.to_le_bytes())?; // PCM format
+    w.write_all(&1u16.to_le_bytes())?; // Mono
+    w.write_all(&sample_rate.to_le_bytes())?;
+    w.write_all(&byte_rate.to_le_bytes())?;
+    w.write_all(&2u16.to_le_bytes())?; // Block align
+    w.write_all(&16u16.to_le_bytes())?; // Bits per sample
+    w.write_all(b"data")?;
+    w.write_all(&data_bytes.to_le_bytes())?;
+    Ok(())
+}
+
+/// Handle to send mechanical events to the live audio engine.
+#[derive(Clone)]
+pub struct AudioHandle {
+    tx: Option<Sender<MechanicalEvent>>,
+}
+
+impl AudioHandle {
+    pub fn disabled() -> Self {
+        Self { tx: None }
+    }
+
+    pub fn send(&self, event: MechanicalEvent) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(event);
+        }
+    }
+
+    pub fn send_all(&self, events: &[MechanicalEvent]) {
+        for &ev in events {
+            self.send(ev);
+        }
+    }
+}
+
+/// Live audio output manager (keeps the `cpal` stream alive while running).
+pub struct LiveAudio {
+    _stream: Option<cpal::Stream>,
+    recorder: Option<Arc<Mutex<WavRecorder>>>,
+    pub handle: AudioHandle,
+    pub backend_info: String,
+}
+
+impl LiveAudio {
+    pub fn start(
+        profile: AcousticProfile,
+        master_volume: f32,
+        spindle_volume: f32,
+        enable_speakers: bool,
+        wav_out: Option<&Path>,
+    ) -> Self {
+        if !enable_speakers && wav_out.is_none() {
+            return Self {
+                _stream: None,
+                recorder: None,
+                handle: AudioHandle::disabled(),
+                backend_info: "disabled".to_string(),
+            };
+        }
+
+        let (tx, rx) = crossbeam_channel::bounded::<MechanicalEvent>(1024);
+        let handle = AudioHandle { tx: Some(tx) };
+
+        if !enable_speakers {
+            // Headless WAV recording thread (no speaker output requested).
+            if let Some(wav_path) = wav_out {
+                if let Ok(rec) = WavRecorder::create(wav_path, 44_100) {
+                    let rec = Arc::new(Mutex::new(rec));
+                    let rec_bg = Arc::clone(&rec);
+                    std::thread::spawn(move || {
+                        let mut synth = HddSynth::new(44_100.0, profile, master_volume, spindle_volume);
+                        let chunk = 441usize; // 10 ms chunks
+                        loop {
+                            drain_events(&rx, &mut synth);
+                            if let Ok(mut guard) = rec_bg.lock() {
+                                for _ in 0..chunk {
+                                    let s = synth.next_sample();
+                                    let _ = guard.write_sample(s);
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    });
+                    return Self {
+                        _stream: None,
+                        recorder: Some(rec),
+                        handle,
+                        backend_info: format!("wav-only ({})", wav_path.display()),
+                    };
+                }
+            }
+            return Self {
+                _stream: None,
+                recorder: None,
+                handle: AudioHandle::disabled(),
+                backend_info: "disabled".to_string(),
+            };
+        }
+
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return Self {
+                _stream: None,
+                recorder: None,
+                handle: AudioHandle::disabled(),
+                backend_info: "no default audio output device found (continuing silently)"
+                    .to_string(),
+            };
+        };
+
+        let Ok(default_cfg) = device.default_output_config() else {
+            return Self {
+                _stream: None,
+                recorder: None,
+                handle: AudioHandle::disabled(),
+                backend_info: "could not query audio device config (continuing silently)"
+                    .to_string(),
+            };
+        };
+
+        let sample_rate = default_cfg.sample_rate().0;
+        let channels = default_cfg.channels() as usize;
+        let device_name = device.name().unwrap_or_else(|_| "default".to_string());
+        let recorder = wav_out
+            .and_then(|p| WavRecorder::create(p, sample_rate).ok())
+            .map(|r| Arc::new(Mutex::new(r)));
+
+        let synth = HddSynth::new(sample_rate as f32, profile, master_volume, spindle_volume);
+        let stream_result = build_cpal_stream(
+            &device,
+            &default_cfg,
+            channels,
+            rx,
+            synth,
+            recorder.clone(),
+        );
+
+        match stream_result {
+            Ok(stream) => {
+                if let Err(err) = stream.play() {
+                    return Self {
+                        _stream: None,
+                        recorder,
+                        handle: AudioHandle::disabled(),
+                        backend_info: format!("audio start failed ({err}); continuing silently"),
+                    };
+                }
+                Self {
+                    _stream: Some(stream),
+                    recorder,
+                    handle,
+                    backend_info: format!("{device_name} @ {sample_rate} Hz ({channels} ch)"),
+                }
+            }
+            Err(err) => Self {
+                _stream: None,
+                recorder,
+                handle: AudioHandle::disabled(),
+                backend_info: format!("audio stream init failed ({err}); continuing silently"),
+            },
+        }
+    }
+
+    pub fn flush_wav(&self) {
+        if let Some(rec) = &self.recorder {
+            if let Ok(mut guard) = rec.lock() {
+                let _ = guard.finalize();
+            }
+        }
+    }
+}
+
+fn drain_events(rx: &Receiver<MechanicalEvent>, synth: &mut HddSynth) {
+    while let Ok(ev) = rx.try_recv() {
+        synth.apply_event(ev);
+    }
+}
+
+fn build_cpal_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    channels: usize,
+    rx: Receiver<MechanicalEvent>,
+    mut synth: HddSynth,
+    recorder: Option<Arc<Mutex<WavRecorder>>>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let err_fn = |err| eprintln!("[audio] stream error: {err}");
+    match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            &config.config(),
+            move |data: &mut [f32], _| {
+                drain_events(&rx, &mut synth);
+                let mut rec_guard = recorder.as_ref().and_then(|r| r.try_lock().ok());
+                for frame in data.chunks_mut(channels) {
+                    let s = synth.next_sample();
+                    if let Some(rec) = rec_guard.as_mut() {
+                        let _ = rec.write_sample(s);
+                    }
+                    for ch in frame.iter_mut() {
+                        *ch = s;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_output_stream(
+            &config.config(),
+            move |data: &mut [i16], _| {
+                drain_events(&rx, &mut synth);
+                let mut rec_guard = recorder.as_ref().and_then(|r| r.try_lock().ok());
+                for frame in data.chunks_mut(channels) {
+                    let s = synth.next_sample();
+                    if let Some(rec) = rec_guard.as_mut() {
+                        let _ = rec.write_sample(s);
+                    }
+                    let pcm = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    for ch in frame.iter_mut() {
+                        *ch = pcm;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_output_stream(
+            &config.config(),
+            move |data: &mut [u16], _| {
+                drain_events(&rx, &mut synth);
+                let mut rec_guard = recorder.as_ref().and_then(|r| r.try_lock().ok());
+                for frame in data.chunks_mut(channels) {
+                    let s = synth.next_sample();
+                    if let Some(rec) = rec_guard.as_mut() {
+                        let _ = rec.write_sample(s);
+                    }
+                    let u = ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                    for ch in frame.iter_mut() {
+                        *ch = u;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        _ => device.build_output_stream(
+            &config.config(),
+            move |data: &mut [f32], _| {
+                drain_events(&rx, &mut synth);
+                for frame in data.chunks_mut(channels) {
+                    let s = synth.next_sample();
+                    for ch in frame.iter_mut() {
+                        *ch = s;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+    }
+}
+
+/// Offline acoustic test / showcase WAV renderer.
+///
+/// Renders: spin-up -> idle hum -> rapid short defrag seeks -> medium seeks ->
+/// long full-stroke seeks -> head park & spin-down.
+pub fn render_demo_wav(
+    path: impl AsRef<Path>,
+    profile: AcousticProfile,
+    rpm: f64,
+    master_volume: f32,
+    spindle_volume: f32,
+) -> io::Result<DemoRenderSummary> {
+    let sample_rate = 44_100u32;
+    let mut synth = HddSynth::new(sample_rate as f32, profile, master_volume, spindle_volume);
+    let mut wav = WavRecorder::create(path, sample_rate)?;
+
+    let render_segment = |secs: f32, s: &mut HddSynth, w: &mut WavRecorder| -> io::Result<(f32, f32)> {
+        let count = (secs * sample_rate as f32) as usize;
+        let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f32;
+        for _ in 0..count {
+            let v = s.next_sample();
+            w.write_sample(v)?;
+            sum_sq += (v as f64) * (v as f64);
+            peak = peak.max(v.abs());
+        }
+        let rms = (sum_sq / count.max(1) as f64).sqrt() as f32;
+        Ok((rms, peak))
+    };
+
+    // 1. Spin-up (3.0 s)
+    synth.apply_event(MechanicalEvent::SpinUp {
+        target_rpm: rpm,
+        duration_secs: 2.8,
+    });
+    let (spin_up_rms, spin_up_peak) = render_segment(3.0, &mut synth, &mut wav)?;
+
+    // 2. Idle spinning (1.0 s)
+    let (idle_rms, idle_peak) = render_segment(1.0, &mut synth, &mut wav)?;
+
+    // 3. Rapid short defrag seeks (1.5 s)
+    let mut short_sum_sq = 0.0f64;
+    let mut short_peak = 0.0f32;
+    let mut short_samples = 0usize;
+    for i in 0..30 {
+        synth.apply_event(MechanicalEvent::Seek {
+            distance_cylinders: 2 + (i % 5) as u32,
+            distance_fraction: 0.002,
+            duration_ms: 1.6,
+            velocity_norm: 0.16,
+        });
+        let step_samples = (0.048 * sample_rate as f32) as usize;
+        for _ in 0..step_samples {
+            let v = synth.next_sample();
+            wav.write_sample(v)?;
+            short_sum_sq += (v as f64) * (v as f64);
+            short_peak = short_peak.max(v.abs());
+            short_samples += 1;
+        }
+    }
+    let short_seek_rms = (short_sum_sq / short_samples.max(1) as f64).sqrt() as f32;
+
+    // 4. Long / full-stroke seeks (1.5 s)
+    let mut long_sum_sq = 0.0f64;
+    let mut long_peak = 0.0f32;
+    let mut long_samples = 0usize;
+    for _ in 0..10 {
+        synth.apply_event(MechanicalEvent::Seek {
+            distance_cylinders: 12_000,
+            distance_fraction: 0.85,
+            duration_ms: 16.5,
+            velocity_norm: 0.96,
+        });
+        let step_samples = (0.15 * sample_rate as f32) as usize;
+        for _ in 0..step_samples {
+            let v = synth.next_sample();
+            wav.write_sample(v)?;
+            long_sum_sq += (v as f64) * (v as f64);
+            long_peak = long_peak.max(v.abs());
+            long_samples += 1;
+        }
+    }
+    let long_seek_rms = (long_sum_sq / long_samples.max(1) as f64).sqrt() as f32;
+
+    // 5. Head park & spin-down (2.5 s)
+    synth.apply_event(MechanicalEvent::HeadPark);
+    synth.apply_event(MechanicalEvent::SpinDown {
+        from_rpm: rpm,
+        duration_secs: 2.2,
+    });
+    let (spin_down_rms, spin_down_peak) = render_segment(2.5, &mut synth, &mut wav)?;
+
+    wav.finalize()?;
+
+    Ok(DemoRenderSummary {
+        sample_rate,
+        spin_up_rms,
+        spin_up_peak,
+        idle_rms,
+        idle_peak,
+        short_seek_rms,
+        short_seek_peak: short_peak,
+        long_seek_rms,
+        long_seek_peak: long_peak,
+        spin_down_rms,
+        spin_down_peak,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DemoRenderSummary {
+    pub sample_rate: u32,
+    pub spin_up_rms: f32,
+    pub spin_up_peak: f32,
+    pub idle_rms: f32,
+    pub idle_peak: f32,
+    pub short_seek_rms: f32,
+    pub short_seek_peak: f32,
+    pub long_seek_rms: f32,
+    pub long_seek_peak: f32,
+    pub spin_down_rms: f32,
+    pub spin_down_peak: f32,
+}
