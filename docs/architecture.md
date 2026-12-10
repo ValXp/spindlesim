@@ -52,3 +52,11 @@ Because a real IDE drive has a single actuator arm, the iSCSI server holds the `
 - **Actuator seek voices**: a 32-voice polyphonic transient engine models each seek as an acceleration impulse at `t = 0` followed (for multi-track seeks) by a braking/settle clack at `0.72 * seek_duration_ms`. Body frequency, click brightness, decay time, and amplitude scale continuously with seek distance and peak actuator velocity, with ±6% deterministic per-seek pitch jitter so rapid seeks sound organic.
 - **Head-park clunk**: triggered on spin-down (`START STOP UNIT` stop or `Ctrl+C`), combining a low chassis thud with a crisp latch snap.
 - **Output stage**: separate `--spindle-volume` and master `--volume` controls followed by `tanh` soft-clipping.
+
+## 4. Live Preset Switching (`control.rs`)
+
+`spindlesim` supports switching between drive presets while an iSCSI session is active:
+
+- **Control socket (`127.0.0.1:3261` default)** handles single-line `STATUS`, `LIST`, and `SWITCH <preset>` commands for background or multi-terminal control (`spindlesim switch <preset>` / `spindlesim status`).
+- **Interactive TTY listener** activates automatically only when `stdin` is a foreground terminal (skipping background/redirected runs), mapping keys `1`–`4` to presets and `p`/`?` to status.
+- **Uninterrupted swap**: `DriveEngine::switch_preset` preserves the 30 GB logical block count, serial number, spindle state, and active iSCSI TCP connection while atomically rebuilding the ZBR geometry and seek curve and sending `MechanicalEvent::SwitchProfile` to `HddSynth`, which smoothly ramps RPM (5400 ↔ 7200 RPM) and slews continuous bearing timbre parameters over ~40 ms without clicks.

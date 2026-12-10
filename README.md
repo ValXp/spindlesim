@@ -19,6 +19,10 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
   - Continuous ball-bearing spindle whine and low-frequency rumble with independent `--spindle-volume` control.
   - Polyphonic actuator seek clicks and crunches scaled by seek distance and actuator velocity (rapid light ticks during defrag/boot, deeper clacks on full-stroke seeks).
   - Distinct head-park latch clunk on spin-down.
+- **Live on-the-fly drive preset switching**:
+  - Switch between all four 2000-era drive models while Windows XP is running without dropping the iSCSI session or restarting the VM.
+  - Works both via local CLI control (`spindlesim switch <preset>` / `spindlesim status`) for background runs and via interactive terminal keys (`1`–`4`, `p` / `?`) when attached to a TTY.
+  - Smoothly ramps spindle pitch between 5400 and 7200 RPM and crossfades bearing whine, rumble, and seek acoustics click-free while swapping the seek curve and ZBR transfer profile.
 
 ## Drive Presets
 
@@ -67,13 +71,34 @@ Audio playback uses WASAPI natively via `cpal`, and sparse backing files automat
    - `--cache-mb <mib>` — set drive cache size (`0` disables cache for pure raw mechanical latency)
    - `--volume <0.0..2.0>` / `--spindle-volume <0.0..2.0>` — adjust master and spindle whine levels
    - `--listen <ip:port>` — default `127.0.0.1:3260`
+   - `--control <ip:port>` — loopback control socket for live preset switching (default `127.0.0.1:3261`; pass `--no-control` to disable)
    - `--iqn <iqn>` — default `iqn.2000-01.local.spindlesim:hdd0`
    - `--wav-out <file.wav>` — record live synthesized audio to a 16-bit PCM WAV file
    - `--demo-wav --wav-out demo.wav` — render a standalone 9.5-second acoustic test WAV (spin-up, idle, short defrag seeks, long seeks, head park and spin-down) without starting the iSCSI server
    - `--no-audio` — run silently without opening an audio device
    - `--verbose` — print per-I/O cylinder, zone, seek, rotational, and transfer timings to stderr
 
-2. Create and attach an era-accurate Windows XP VirtualBox VM:
+2. **Switch drive models live** (without disconnecting VirtualBox or restarting Windows XP):
+
+   - **From any terminal (works when `spindlesim` is running in the background):**
+
+     ```bash
+     spindlesim switch wd-caviar          # switch to 5400 RPM Western Digital Caviar
+     spindlesim switch ibm-deskstar-75gxp # switch to 7200 RPM IBM Deskstar 75GXP
+     spindlesim switch 2                  # or use preset number 1-4
+     spindlesim status                    # inspect active preset, RPM, and I/O counters
+     ```
+
+     Use `--control <ip:port>` if you started the simulator with a non-default `--control` address.
+
+   - **Interactive terminal keybinds** (when `spindlesim` is running in a foreground TTY):
+     - `1` — `quantum-fireball` (7200 RPM)
+     - `2` — `maxtor-diamondmax` (7200 RPM)
+     - `3` — `ibm-deskstar-75gxp` (7200 RPM)
+     - `4` — `wd-caviar` (5400 RPM)
+     - `p` or `?` — display the active preset and keybind list
+
+3. Create and attach an era-accurate Windows XP VirtualBox VM:
 
    - **Linux / macOS:** `./scripts/create-xp-vm.sh "Windows XP Retro" /path/to/winxp.iso`
    - **Windows (PowerShell):** `.\scripts\create-xp-vm.ps1 -VmName "Windows XP Retro" -IsoPath C:\path\to\winxp.iso`

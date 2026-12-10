@@ -112,6 +112,11 @@ impl TransientVoice {
 pub struct HddSynth {
     sample_rate: f32,
     profile: AcousticProfile,
+    /// Smoothed spindle timbre parameters so live preset switches are click-free.
+    cur_whine_gain: f32,
+    cur_whine_harmonic: f32,
+    cur_whine_harmonic_2: f32,
+    cur_rumble_gain: f32,
     master_volume: f32,
     spindle_volume: f32,
     spindle: SpindleRamp,
@@ -135,6 +140,10 @@ impl HddSynth {
         Self {
             sample_rate: sample_rate.max(8000.0),
             profile,
+            cur_whine_gain: profile.whine_gain,
+            cur_whine_harmonic: profile.whine_harmonic,
+            cur_whine_harmonic_2: profile.whine_harmonic_2,
+            cur_rumble_gain: profile.rumble_gain,
             master_volume: master_volume.clamp(0.0, 2.0),
             spindle_volume: spindle_volume.clamp(0.0, 2.0),
             spindle: SpindleRamp::Idle { rpm: 0.0 },
@@ -147,6 +156,10 @@ impl HddSynth {
             voices: [TransientVoice::EMPTY; 32],
             next_voice: 0,
         }
+    }
+
+    pub fn profile(&self) -> AcousticProfile {
+        self.profile
     }
 
     pub fn current_rpm(&self) -> f32 {
@@ -310,6 +323,30 @@ impl HddSynth {
                     phase_click: 0.0,
                 });
             }
+            MechanicalEvent::SwitchProfile {
+                profile,
+                target_rpm,
+                ramp_secs,
+            } => {
+                self.profile = profile;
+                // Only smoothly ramp RPM if the spindle is currently spinning or spinning up.
+                let should_ramp = match self.spindle {
+                    SpindleRamp::Idle { rpm } => rpm > 5.0,
+                    SpindleRamp::Ramping { target_rpm: t, .. } => t > 5.0,
+                };
+                if should_ramp {
+                    let cur = self.current_rpm();
+                    let target = target_rpm as f32;
+                    if (cur - target).abs() > 1.0 {
+                        self.spindle = SpindleRamp::Ramping {
+                            start_rpm: cur,
+                            target_rpm: target,
+                            elapsed: 0.0,
+                            duration: ramp_secs.max(0.05) as f32,
+                        };
+                    }
+                }
+            }
         }
     }
 
@@ -351,6 +388,16 @@ impl HddSynth {
         let mut mix = 0.0f32;
         let white = self.rng.next_bipolar();
 
+        // Smoothly slew continuous spindle timbre parameters (~40 ms time constant)
+        // so live preset switches crossfade without clicks or pops.
+        let smooth_alpha = (dt / 0.04).min(1.0);
+        self.cur_whine_gain += (self.profile.whine_gain - self.cur_whine_gain) * smooth_alpha;
+        self.cur_whine_harmonic +=
+            (self.profile.whine_harmonic - self.cur_whine_harmonic) * smooth_alpha;
+        self.cur_whine_harmonic_2 +=
+            (self.profile.whine_harmonic_2 - self.cur_whine_harmonic_2) * smooth_alpha;
+        self.cur_rumble_gain += (self.profile.rumble_gain - self.cur_rumble_gain) * smooth_alpha;
+
         // 1. Continuous spindle motor + ball-bearing whine & rumble.
         if rpm > 5.0 {
             let f0 = rpm / 60.0;
@@ -359,9 +406,9 @@ impl HddSynth {
 
             self.phase_fund = (self.phase_fund + TAU * f0 * dt) % TAU;
             self.phase_whine1 =
-                (self.phase_whine1 + TAU * f0 * self.profile.whine_harmonic * dt) % TAU;
+                (self.phase_whine1 + TAU * f0 * self.cur_whine_harmonic * dt) % TAU;
             self.phase_whine2 =
-                (self.phase_whine2 + TAU * f0 * self.profile.whine_harmonic_2 * dt) % TAU;
+                (self.phase_whine2 + TAU * f0 * self.cur_whine_harmonic_2 * dt) % TAU;
 
             // Motor fundamental + 2nd + 4th harmonics.
             let motor = 0.45 * self.phase_fund.sin()
@@ -388,8 +435,8 @@ impl HddSynth {
 
             let spindle_sig = spin_env
                 * (motor * 0.11 * res_bump
-                    + whine * self.profile.whine_gain * 0.32
-                    + rumble * self.profile.rumble_gain * 0.55 * res_bump
+                    + whine * self.cur_whine_gain * 0.32
+                    + rumble * self.cur_rumble_gain * 0.55 * res_bump
                     + hiss * 0.045 * rpm_norm);
 
             mix += spindle_sig * self.spindle_volume;

@@ -6,9 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use spindlesim::audio::{render_demo_wav, AudioHandle, HddSynth};
+use spindlesim::control::{handle_interactive_key, send_control_command, ControlServer};
 use spindlesim::iscsi::{format_target_portal, IscsiConfig, IscsiServer};
 use spindlesim::physics::{DrivePhysics, MechanicalEvent, SpindleState, ZbrGeometry};
-use spindlesim::presets::{find_preset, DEFAULT_30GB_SECTORS, PRESETS};
+use spindlesim::presets::{find_preset, resolve_preset, DEFAULT_30GB_SECTORS, PRESETS};
 use spindlesim::scsi::DriveEngine;
 use spindlesim::storage::{SparseDisk, SECTOR_SIZE};
 
@@ -793,4 +794,220 @@ fn test_ipv6_target_portal_formatting() {
         format_target_portal("[fe80::1]:3260".parse().unwrap()),
         "[fe80::1]:3260"
     );
+}
+
+#[test]
+fn test_live_audio_synth_profile_switch_smooth_ramp_and_no_glitch() {
+    let qf = find_preset("quantum-fireball").unwrap();
+    let wd = find_preset("wd-caviar").unwrap();
+    let ibm = find_preset("ibm-deskstar-75gxp").unwrap();
+
+    // 1. Switching while stopped updates profile without spinning up.
+    let mut stopped_synth = HddSynth::new(44_100.0, qf.acoustic, 0.9, 0.7);
+    stopped_synth.apply_event(MechanicalEvent::SwitchProfile {
+        profile: wd.acoustic,
+        target_rpm: wd.rpm,
+        ramp_secs: 0.5,
+    });
+    for _ in 0..4_410 {
+        assert!(stopped_synth.next_sample().abs() < 1e-5);
+    }
+    assert!(stopped_synth.current_rpm() < 1.0);
+    assert!((stopped_synth.profile().seek_body_hz - wd.acoustic.seek_body_hz).abs() < 1e-3);
+
+    // 2. Spin up to 7200 RPM, then live-switch to 5400 RPM WD Caviar and verify smooth ramp.
+    let mut synth = HddSynth::new(44_100.0, qf.acoustic, 0.85, 0.70);
+    synth.apply_event(MechanicalEvent::SpinUp {
+        target_rpm: qf.rpm,
+        duration_secs: 0.1,
+    });
+    for _ in 0..8_820 {
+        synth.next_sample();
+    }
+    assert!(
+        (synth.current_rpm() - 7200.0).abs() < 20.0,
+        "expected ~7200 RPM before switch, got {}",
+        synth.current_rpm()
+    );
+
+    let prev_sample = synth.next_sample();
+    synth.apply_event(MechanicalEvent::SwitchProfile {
+        profile: wd.acoustic,
+        target_rpm: wd.rpm,
+        ramp_secs: 0.4,
+    });
+
+    // Check first 50 ms of transition for absence of sudden step clicks/glitches.
+    let mut last = prev_sample;
+    let mut max_step = 0.0f32;
+    for _ in 0..2_205 {
+        let s = synth.next_sample();
+        assert!(s.is_finite(), "synthesizer emitted non-finite sample");
+        max_step = max_step.max((s - last).abs());
+        last = s;
+    }
+    assert!(
+        max_step < 0.25,
+        "live profile switch produced a large discontinuity step: {max_step}"
+    );
+
+    // Advance past the 0.4s ramp and confirm RPM settled smoothly at 5400 RPM.
+    for _ in 0..22_050 {
+        synth.next_sample();
+    }
+    assert!(
+        (synth.current_rpm() - 5400.0).abs() < 20.0,
+        "expected ~5400 RPM after switch, got {}",
+        synth.current_rpm()
+    );
+
+    // Switch back up to 7200 RPM IBM Deskstar and verify RPM + seek profile update.
+    synth.apply_event(MechanicalEvent::SwitchProfile {
+        profile: ibm.acoustic,
+        target_rpm: ibm.rpm,
+        ramp_secs: 0.3,
+    });
+    for _ in 0..20_000 {
+        synth.next_sample();
+    }
+    assert!(
+        (synth.current_rpm() - 7200.0).abs() < 20.0,
+        "expected ~7200 RPM after switching back to Deskstar, got {}",
+        synth.current_rpm()
+    );
+    assert!((synth.profile().seek_click_hz - ibm.acoustic.seek_click_hz).abs() < 1e-3);
+}
+
+#[test]
+fn test_live_preset_switch_over_control_socket_without_iscsi_disconnect() {
+    let disk_path = temp_path("iscsi_live_switch.img");
+    let qf = find_preset("quantum-fireball").unwrap();
+    let disk = SparseDisk::open_or_create(&disk_path, DEFAULT_30GB_SECTORS).unwrap();
+    let mut physics = DrivePhysics::new(qf, DEFAULT_30GB_SECTORS, None);
+    physics.set_simulated_clock(0.0);
+
+    let engine = Arc::new(Mutex::new(DriveEngine::new(
+        disk,
+        physics,
+        2,
+        AudioHandle::disabled(),
+        false,
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let iqn = "iqn.2000-01.local.spindlesim:liveswitch".to_string();
+
+    let server = IscsiServer::bind(
+        IscsiConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            target_iqn: iqn.clone(),
+            verbose: false,
+        },
+        Arc::clone(&engine),
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let iscsi_addr = server.local_addr();
+    let iscsi_handle = thread::spawn(move || server.run().unwrap());
+
+    let control = ControlServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&engine),
+        None,
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let ctrl_addr = control.local_addr();
+
+    // Open one persistent iSCSI session and keep it active across multiple preset switches.
+    let mut client = TestIscsiClient::connect(iscsi_addr);
+    client.login(
+        0,
+        3,
+        true,
+        &[
+            ("InitiatorName", "iqn.2008-04.org.virtualbox:liveswitch"),
+            ("TargetName", &iqn),
+            ("SessionType", "Normal"),
+            ("AuthMethod", "None"),
+        ],
+    );
+
+    // Write initial payload under Quantum Fireball (7200 RPM).
+    let payload_a: Vec<u8> = (0..(16 * 512)).map(|i| ((i * 17 + 5) % 251) as u8).collect();
+    let mut w10 = [0u8; 16];
+    w10[0] = 0x2A;
+    w10[2..6].copy_from_slice(&4096u32.to_be_bytes());
+    w10[7..9].copy_from_slice(&16u16.to_be_bytes());
+    assert_eq!(client.scsi_write_cmd(w10, &payload_a, 4096), 0);
+
+    // Query STATUS and LIST over control socket.
+    let status1 = send_control_command(ctrl_addr, "STATUS").unwrap();
+    assert!(status1.starts_with("OK quantum-fireball"));
+    let list_reply = send_control_command(ctrl_addr, "LIST").unwrap();
+    assert!(list_reply.contains("wd-caviar") && list_reply.contains("ibm-deskstar-75gxp"));
+
+    // Live-switch to 5400 RPM WD Caviar over control socket while iSCSI session is open.
+    let sw1 = send_control_command(ctrl_addr, "SWITCH wd-caviar").unwrap();
+    assert!(sw1.starts_with("OK switched to wd-caviar"), "got: {sw1}");
+
+    // Verify invalid preset returns ERR without breaking server or iSCSI session.
+    let bad = send_control_command(ctrl_addr, "SWITCH nonexistent-drive").unwrap();
+    assert!(bad.starts_with("ERR "));
+
+    // Verify READ CAPACITY (10) still reports the exact same 30 GB sector count on the same session.
+    let mut rc10 = [0u8; 16];
+    rc10[0] = 0x25;
+    let (st, cap10) = client.scsi_read_cmd(rc10, 8);
+    assert_eq!(st, 0);
+    let last_lba = u32::from_be_bytes([cap10[0], cap10[1], cap10[2], cap10[3]]) as u64;
+    assert_eq!(last_lba, DEFAULT_30GB_SECTORS - 1);
+
+    // Verify physics updated to WD Caviar (5400 RPM, ~21.5 ms full stroke).
+    {
+        let eng = engine.lock().unwrap();
+        assert_eq!(eng.physics.preset.id, "wd-caviar");
+        assert!((eng.physics.geometry.rpm - 5400.0).abs() < 1e-6);
+        let (full_ms, _) = eng
+            .physics
+            .seek_time_ms(eng.physics.geometry.total_cylinders - 1);
+        assert!((full_ms - 21.5).abs() < 0.1);
+    }
+
+    // Read back data written before the switch on the same uninterrupted session.
+    let mut r10 = [0u8; 16];
+    r10[0] = 0x28;
+    r10[2..6].copy_from_slice(&4096u32.to_be_bytes());
+    r10[7..9].copy_from_slice(&16u16.to_be_bytes());
+    let (st, read_a) = client.scsi_read_cmd(r10, payload_a.len());
+    assert_eq!(st, 0);
+    assert_eq!(read_a, payload_a);
+
+    // Live-switch again via interactive keybind '3' (ibm-deskstar-75gxp) and check 'p' status.
+    let key_msg = handle_interactive_key('3', &engine, None).unwrap();
+    assert!(key_msg.contains("ibm-deskstar-75gxp"));
+    let info_msg = handle_interactive_key('p', &engine, None).unwrap();
+    assert!(info_msg.contains("ibm-deskstar-75gxp") && info_msg.contains("7200 RPM"));
+    assert_eq!(resolve_preset("4").unwrap().id, "wd-caviar");
+
+    // Write and read another block on the same iSCSI session after the second live switch.
+    let payload_b: Vec<u8> = (0..(8 * 512)).map(|i| ((i * 31 + 11) % 251) as u8).collect();
+    let mut w10_b = [0u8; 16];
+    w10_b[0] = 0x2A;
+    w10_b[2..6].copy_from_slice(&8192u32.to_be_bytes());
+    w10_b[7..9].copy_from_slice(&8u16.to_be_bytes());
+    assert_eq!(client.scsi_write_cmd(w10_b, &payload_b, 4096), 0);
+
+    let mut r10_b = [0u8; 16];
+    r10_b[0] = 0x28;
+    r10_b[2..6].copy_from_slice(&8192u32.to_be_bytes());
+    r10_b[7..9].copy_from_slice(&8u16.to_be_bytes());
+    let (st, read_b) = client.scsi_read_cmd(r10_b, payload_b.len());
+    assert_eq!(st, 0);
+    assert_eq!(read_b, payload_b);
+
+    client.logout();
+    shutdown.store(true, Ordering::SeqCst);
+    iscsi_handle.join().unwrap();
+    control.join();
+    let _ = std::fs::remove_file(&disk_path);
 }

@@ -13,6 +13,9 @@ cpal = "0.15"
 crossbeam-channel = "0.5"
 ctrlc = "3.4"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

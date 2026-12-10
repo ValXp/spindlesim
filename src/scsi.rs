@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use crate::audio::AudioHandle;
-use crate::physics::{DriveCache, DrivePhysics, IoTiming, MechanicalEvent};
+use crate::physics::{DriveCache, DrivePhysics, IoTiming, MechanicalEvent, SpindleState};
+use crate::presets::DrivePreset;
 use crate::storage::{SparseDisk, SECTOR_SIZE};
 
 pub const STATUS_GOOD: u8 = 0x00;
@@ -70,6 +71,23 @@ pub struct DriveStats {
     pub total_simulated_ms: f64,
 }
 
+/// Snapshot of the active drive preset, geometry, spindle state, and I/O counters.
+#[derive(Debug, Clone)]
+pub struct DriveStatus {
+    pub preset_id: &'static str,
+    pub display_name: &'static str,
+    pub year: u16,
+    pub rpm: f64,
+    pub avg_seek_ms: f64,
+    pub full_stroke_ms: f64,
+    pub outer_mb_s: f64,
+    pub inner_mb_s: f64,
+    pub cache_mb: usize,
+    pub total_sectors: u64,
+    pub spindle_state: &'static str,
+    pub stats: DriveStats,
+}
+
 impl DriveEngine {
     pub fn new(
         disk: SparseDisk,
@@ -101,6 +119,51 @@ impl DriveEngine {
         let mut events = Vec::new();
         self.physics.spin_down(&mut events);
         self.audio.send_all(&events);
+    }
+
+    /// Atomically switch the active drive preset while keeping storage capacity,
+    /// serial number, and active iSCSI sessions uninterrupted.
+    pub fn switch_preset(
+        &mut self,
+        preset: DrivePreset,
+        cache_mb_override: Option<usize>,
+    ) -> DriveStatus {
+        let target_cache_mb = cache_mb_override.unwrap_or(preset.default_cache_mb);
+        if self.cache.capacity_mb() != target_cache_mb {
+            let _ = self.disk.sync();
+            self.cache.clear_dirty();
+            self.cache.resize(target_cache_mb);
+        }
+
+        let mut events = Vec::new();
+        self.physics.switch_preset(preset, None, &mut events);
+        self.audio.send_all(&events);
+        self.status()
+    }
+
+    /// Return a snapshot of the currently active drive preset and runtime state.
+    pub fn status(&mut self) -> DriveStatus {
+        self.physics.update_spindle();
+        let spindle_state = match self.physics.spindle_state {
+            SpindleState::Stopped => "stopped",
+            SpindleState::SpinningUp { .. } => "spinning-up",
+            SpindleState::Running => "running",
+            SpindleState::SpinningDown { .. } => "spinning-down",
+        };
+        DriveStatus {
+            preset_id: self.physics.preset.id,
+            display_name: self.physics.preset.display_name,
+            year: self.physics.preset.year,
+            rpm: self.physics.geometry.rpm,
+            avg_seek_ms: self.physics.preset.avg_seek_ms,
+            full_stroke_ms: self.physics.preset.full_stroke_ms,
+            outer_mb_s: self.physics.preset.outer_mb_s,
+            inner_mb_s: self.physics.preset.inner_mb_s,
+            cache_mb: self.cache.capacity_mb(),
+            total_sectors: self.disk.total_sectors(),
+            spindle_state,
+            stats: self.stats.clone(),
+        }
     }
 
     /// Execute a SCSI CDB against LUN 0 and return data, status, and simulated mechanical delay.

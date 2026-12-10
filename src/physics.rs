@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::presets::DrivePreset;
+use crate::presets::{AcousticProfile, DrivePreset};
 use crate::storage::SECTOR_SIZE;
 
 /// One Zoned Bit Recording (ZBR) radial band on the platter.
@@ -59,6 +59,11 @@ pub enum MechanicalEvent {
         velocity_norm: f32,
     },
     HeadPark,
+    SwitchProfile {
+        profile: AcousticProfile,
+        target_rpm: f64,
+        ramp_secs: f64,
+    },
 }
 
 /// Breakdown of simulated time for a single I/O operation.
@@ -237,6 +242,30 @@ impl DriveCache {
         self.max_segments * Self::SEGMENT_BYTES
     }
 
+    pub fn capacity_mb(&self) -> usize {
+        self.capacity_bytes() / (1024 * 1024)
+    }
+
+    /// Resize the cache capacity cleanly (evicting LRU entries if shrinking, preserving entries if unchanged).
+    pub fn resize(&mut self, cache_mb: usize) {
+        let new_max = (cache_mb * 1024 * 1024) / Self::SEGMENT_BYTES;
+        self.max_segments = new_max;
+        if new_max == 0 {
+            self.segments.clear();
+            self.dirty.clear();
+            self.lru.clear();
+            return;
+        }
+        while self.segments.len() > new_max {
+            if let Some(evict_id) = self.lru.pop_front() {
+                self.segments.remove(&evict_id);
+                self.dirty.remove(&evict_id);
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Check if the entire sector range `[lba, lba + count)` is resident in cache.
     pub fn contains_range(&self, lba: u64, count: u64) -> bool {
         if !self.is_enabled() || count == 0 {
@@ -348,15 +377,7 @@ impl DrivePhysics {
     pub fn new(preset: DrivePreset, total_sectors: u64, rpm_override: Option<f64>) -> Self {
         let rpm = rpm_override.unwrap_or(preset.rpm).max(60.0);
         let geometry = ZbrGeometry::build(&preset, total_sectors, rpm);
-        let c = geometry.total_cylinders.max(4) as f64;
-        let seek_knee = (c * 0.25).max(2.0);
-        let d_avg = (c / 3.0).max(seek_knee + 1.0);
-        let d_max = (c - 1.0).max(d_avg + 1.0);
-
-        let seek_c = ((preset.full_stroke_ms - preset.avg_seek_ms) / (d_max - d_avg)).max(0.0);
-        let t_knee = (preset.avg_seek_ms - seek_c * (d_avg - seek_knee))
-            .max(preset.track_to_track_ms + 0.1);
-        let seek_a = (t_knee - preset.track_to_track_ms) / (seek_knee.sqrt() - 1.0).max(1e-6);
+        let (seek_knee, seek_a, seek_c) = compute_seek_coeffs(&preset, geometry.total_cylinders);
 
         Self {
             preset,
@@ -370,6 +391,47 @@ impl DrivePhysics {
             seek_a,
             seek_c,
         }
+    }
+
+    /// Switch to a new drive preset on the fly while preserving logical sector count,
+    /// spindle running state, clock continuity, and radial head position.
+    pub fn switch_preset(
+        &mut self,
+        preset: DrivePreset,
+        rpm_override: Option<f64>,
+        events: &mut Vec<MechanicalEvent>,
+    ) {
+        self.update_spindle();
+        let total_sectors = self.geometry.total_sectors;
+        let old_rpm = self.geometry.rpm;
+        let old_max_cyl = self.geometry.total_cylinders.saturating_sub(1).max(1) as f64;
+        let radial_frac = (self.current_cylinder as f64 / old_max_cyl).clamp(0.0, 1.0);
+
+        let new_rpm = rpm_override.unwrap_or(preset.rpm).max(60.0);
+        let new_geometry = ZbrGeometry::build(&preset, total_sectors, new_rpm);
+        let (seek_knee, seek_a, seek_c) = compute_seek_coeffs(&preset, new_geometry.total_cylinders);
+
+        let new_max_cyl = new_geometry.total_cylinders.saturating_sub(1);
+        self.current_cylinder = ((radial_frac * new_max_cyl as f64).round() as u32).min(new_max_cyl);
+        self.current_head = self.current_head.min(new_geometry.heads.saturating_sub(1));
+
+        let ramp_secs = if (old_rpm - new_rpm).abs() > 1.0 {
+            1.2
+        } else {
+            0.15
+        };
+
+        events.push(MechanicalEvent::SwitchProfile {
+            profile: preset.acoustic,
+            target_rpm: new_rpm,
+            ramp_secs,
+        });
+
+        self.preset = preset;
+        self.geometry = new_geometry;
+        self.seek_knee = seek_knee;
+        self.seek_a = seek_a;
+        self.seek_c = seek_c;
     }
 
     /// Enable deterministic virtual clock mode for tests.
@@ -569,4 +631,17 @@ impl DrivePhysics {
             target_cylinder: target.cylinder,
         }
     }
+}
+
+fn compute_seek_coeffs(preset: &DrivePreset, total_cylinders: u32) -> (f64, f64, f64) {
+    let c = total_cylinders.max(4) as f64;
+    let seek_knee = (c * 0.25).max(2.0);
+    let d_avg = (c / 3.0).max(seek_knee + 1.0);
+    let d_max = (c - 1.0).max(d_avg + 1.0);
+
+    let seek_c = ((preset.full_stroke_ms - preset.avg_seek_ms) / (d_max - d_avg)).max(0.0);
+    let t_knee =
+        (preset.avg_seek_ms - seek_c * (d_avg - seek_knee)).max(preset.track_to_track_ms + 0.1);
+    let seek_a = (t_knee - preset.track_to_track_ms) / (seek_knee.sqrt() - 1.0).max(1e-6);
+    (seek_knee, seek_a, seek_c)
 }

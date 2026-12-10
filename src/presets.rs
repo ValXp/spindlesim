@@ -206,3 +206,14 @@ pub fn find_preset(id: &str) -> Option<DrivePreset> {
         .find(|p| p.id == normalized)
         .cloned()
 }
+
+/// Resolve a preset by ID (case-insensitive) or 1-based menu index (`"1"`..=`"4"`).
+pub fn resolve_preset(spec: &str) -> Option<DrivePreset> {
+    let trimmed = spec.trim();
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        if idx >= 1 && idx <= PRESETS.len() {
+            return Some(PRESETS[idx - 1].clone());
+        }
+    }
+    find_preset(trimmed)
+}
