@@ -5,3 +5,5 @@ pub mod physics;
 pub mod presets;
 pub mod scsi;
 pub mod storage;
+pub mod telemetry;
+pub mod viz;

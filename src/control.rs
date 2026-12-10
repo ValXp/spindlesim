@@ -1,17 +1,19 @@
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::presets::{resolve_preset, PRESETS};
 use crate::scsi::{DriveEngine, DriveStatus};
+use crate::telemetry::{TelemetryHub, TelemetrySnapshot};
 
-/// Default loopback TCP address for live runtime control (`spindlesim switch` / `spindlesim status`).
+/// Default loopback TCP address for live runtime control (`spindlesim switch` / `spindlesim status` / `spindlesim viz`).
 pub const DEFAULT_CONTROL_ADDR: &str = "127.0.0.1:3261";
 
 const MAX_CONTROL_LINE_BYTES: usize = 256;
+const MAX_STREAM_CLIENTS: usize = 16;
 
 /// Format a human-readable single-line summary of the active drive status.
 pub fn format_status_line(status: &DriveStatus) -> String {
@@ -67,11 +69,24 @@ impl ControlServer {
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
+        let telemetry = engine
+            .lock()
+            .map(|eng| eng.telemetry_hub())
+            .map_err(|_| io::Error::other("drive engine lock poisoned"))?;
+        let active_streams = Arc::new(AtomicUsize::new(0));
+
         let handle = thread::spawn(move || {
             while !shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
-                        let _ = handle_control_client(stream, &engine, cache_mb_override);
+                        let _ = handle_control_client(
+                            stream,
+                            &engine,
+                            &telemetry,
+                            cache_mb_override,
+                            &shutdown,
+                            &active_streams,
+                        );
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
@@ -108,10 +123,23 @@ impl Drop for ControlServer {
     }
 }
 
+struct StreamSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for StreamSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn handle_control_client(
     mut stream: TcpStream,
     engine: &Arc<Mutex<DriveEngine>>,
+    telemetry: &Arc<TelemetryHub>,
     cache_mb_override: Option<usize>,
+    shutdown: &Arc<AtomicBool>,
+    active_streams: &Arc<AtomicUsize>,
 ) -> io::Result<()> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -141,6 +169,50 @@ fn handle_control_client(
     }
 
     let trimmed = line.trim();
+    let mut parts = trimmed.split_whitespace();
+    if let Some(verb) = parts.next() {
+        if verb.eq_ignore_ascii_case("TELEMETRY") {
+            let json = telemetry.snapshot().to_json();
+            stream.write_all(b"OK ")?;
+            stream.write_all(json.as_bytes())?;
+            stream.write_all(b"\n")?;
+            return stream.flush();
+        }
+        if verb.eq_ignore_ascii_case("STREAM") {
+            let hz = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(60)
+                .clamp(1, 120);
+            let prev = active_streams.fetch_add(1, Ordering::Relaxed);
+            if prev >= MAX_STREAM_CLIENTS {
+                active_streams.fetch_sub(1, Ordering::Relaxed);
+                let _ = stream.write_all(b"ERR too many telemetry streams\n");
+                return Ok(());
+            }
+            let guard = StreamSlotGuard {
+                counter: Arc::clone(active_streams),
+            };
+            let telemetry_clone = Arc::clone(telemetry);
+            let shutdown_clone = Arc::clone(shutdown);
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            thread::spawn(move || {
+                let _guard = guard;
+                let interval = Duration::from_secs_f64(1.0 / hz as f64);
+                while !shutdown_clone.load(Ordering::Relaxed) {
+                    let mut payload = telemetry_clone.snapshot().to_json();
+                    payload.push('\n');
+                    if stream.write_all(payload.as_bytes()).is_err() {
+                        break;
+                    }
+                    thread::sleep(interval);
+                }
+            });
+            return Ok(());
+        }
+    }
+
     let response = dispatch_control_command(trimmed, engine, cache_mb_override);
     stream.write_all(response.as_bytes())?;
     stream.write_all(b"\n")?;
@@ -194,7 +266,9 @@ pub fn dispatch_control_command(
                 Err(_) => "ERR drive engine lock poisoned".to_string(),
             }
         }
-        other => format!("ERR unknown command '{other}' (expected STATUS, LIST, or SWITCH <preset>)"),
+        other => format!(
+            "ERR unknown command '{other}' (expected STATUS, LIST, SWITCH <preset>, TELEMETRY, or STREAM [hz])"
+        ),
     }
 }
 
@@ -213,6 +287,27 @@ pub fn send_control_command(addr: SocketAddr, command: &str) -> io::Result<Strin
     let mut reply = String::new();
     reader.read_line(&mut reply)?;
     Ok(reply.trim().to_string())
+}
+
+/// Fetch a single lock-free `TelemetrySnapshot` from a running `spindlesim` instance.
+pub fn fetch_telemetry(addr: SocketAddr) -> io::Result<TelemetrySnapshot> {
+    let reply = send_control_command(addr, "TELEMETRY")?;
+    let json = reply
+        .strip_prefix("OK ")
+        .ok_or_else(|| io::Error::other(format!("unexpected TELEMETRY reply: {reply}")))?;
+    TelemetrySnapshot::from_json(json).map_err(io::Error::other)
+}
+
+/// Open a persistent newline-delimited telemetry stream at `hz` frames per second.
+pub fn open_telemetry_stream(addr: SocketAddr, hz: u32) -> io::Result<BufReader<TcpStream>> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let cmd = format!("STREAM {}\n", hz.clamp(1, 120));
+    stream.write_all(cmd.as_bytes())?;
+    stream.flush()?;
+    Ok(BufReader::new(stream))
 }
 
 /// Handle a single interactive key press (`1`-`4`, `p`, `?`).

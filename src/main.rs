@@ -15,6 +15,7 @@ use spindlesim::physics::DrivePhysics;
 use spindlesim::presets::{resolve_preset, DEFAULT_30GB_SECTORS, PRESETS};
 use spindlesim::scsi::DriveEngine;
 use spindlesim::storage::{SparseDisk, SECTOR_SIZE};
+use spindlesim::viz::{run_visualizer, VizBackend};
 
 #[derive(Subcommand, Debug)]
 enum Command {
@@ -29,6 +30,12 @@ enum Command {
     },
     /// Show the active drive preset and runtime status of a running spindlesim instance.
     Status {
+        /// Local control address of the running spindlesim instance.
+        #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
+        control: SocketAddr,
+    },
+    /// Open the live mechanical hard drive visualizer connected to a running spindlesim instance.
+    Viz {
         /// Local control address of the running spindlesim instance.
         #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
         control: SocketAddr,
@@ -112,6 +119,10 @@ struct Cli {
     /// Start spinning immediately on launch instead of waiting for the first iSCSI connection.
     #[arg(long)]
     spin_up_on_start: bool,
+
+    /// Open the live native mechanical hard drive visualizer window alongside the simulator.
+    #[arg(long)]
+    viz: bool,
 
     /// Log each physical I/O timing breakdown to stderr.
     #[arg(long)]
@@ -312,7 +323,36 @@ fn main() -> ExitCode {
     }
     println!("Ready. Press Ctrl+C to spin down and exit.");
 
-    let run_res = server.run();
+    let run_res = if cli.viz {
+        let telemetry = engine
+            .lock()
+            .expect("drive engine lock")
+            .telemetry_hub();
+        let iscsi_handle = std::thread::spawn(move || server.run());
+        let viz_res = run_visualizer(VizBackend::Local {
+            telemetry,
+            engine: Arc::clone(&engine),
+            cache_mb_override: cli.cache_mb,
+            shutdown: Arc::clone(&shutdown),
+        });
+        shutdown.store(true, Ordering::SeqCst);
+        let iscsi_res = match iscsi_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(std::io::Error::other("iSCSI server thread panicked")),
+        };
+        if let Err(err) = viz_res {
+            eprintln!("Visualizer error: {err}");
+            if iscsi_res.is_ok() {
+                Err(std::io::Error::other(err))
+            } else {
+                iscsi_res
+            }
+        } else {
+            iscsi_res
+        }
+    } else {
+        server.run()
+    };
     shutdown.store(true, Ordering::SeqCst);
     interactive.stop();
     if let Some(ctrl) = control_server {
@@ -381,6 +421,15 @@ fn run_subcommand(cmd: Command) -> ExitCode {
                 eprintln!(
                     "Failed to connect to running spindlesim control socket at {control}: {err}"
                 );
+                ExitCode::FAILURE
+            }
+        },
+        Command::Viz { control } => match run_visualizer(VizBackend::Remote {
+            control_addr: control,
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
                 ExitCode::FAILURE
             }
         },

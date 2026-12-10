@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,12 +6,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use spindlesim::audio::{render_demo_wav, AudioHandle, HddSynth};
-use spindlesim::control::{handle_interactive_key, send_control_command, ControlServer};
+use spindlesim::control::{
+    fetch_telemetry, handle_interactive_key, open_telemetry_stream, send_control_command,
+    ControlServer,
+};
 use spindlesim::iscsi::{format_target_portal, IscsiConfig, IscsiServer};
 use spindlesim::physics::{DrivePhysics, MechanicalEvent, SpindleState, ZbrGeometry};
 use spindlesim::presets::{find_preset, resolve_preset, DEFAULT_30GB_SECTORS, PRESETS};
 use spindlesim::scsi::DriveEngine;
 use spindlesim::storage::{SparseDisk, SECTOR_SIZE};
+use spindlesim::telemetry::{OpState, TelemetrySnapshot};
+use spindlesim::viz::solve_actuator_head_pos;
 
 fn temp_path(name: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();
@@ -1127,4 +1132,182 @@ fn test_structure_borne_spectral_balance_and_no_hiss_all_presets() {
         ibm_ratio > maxtor_ratio * 1.15,
         "expected IBM Deskstar ({ibm_ratio:.3}) to have crisper click-to-body ratio than Maxtor ({maxtor_ratio:.3})"
     );
+}
+
+#[test]
+fn test_telemetry_snapshot_json_roundtrip() {
+    let original = TelemetrySnapshot {
+        preset_id: "ibm-deskstar-75gxp".to_string(),
+        display_name: "IBM Deskstar 75GXP 30GB (DTLA-307030)".to_string(),
+        year: 2000,
+        rpm: 7200.0,
+        target_rpm: 7200.0,
+        platter_angle: 0.421875,
+        current_cylinder: 14_250,
+        total_cylinders: 38_144,
+        radial_pos: 0.37359,
+        target_cylinder: 22_100,
+        target_radial_pos: 0.57939,
+        op_state: OpState::Seek,
+        active_zone: 6,
+        total_zones: 16,
+        active_head: 2,
+        iops: 118.5,
+        throughput_mb_s: 24.375,
+        last_seek_ms: 8.42,
+        reads: 420,
+        writes: 135,
+        cache_hits: 99,
+        read_pulse: 420,
+        write_pulse: 135,
+        last_io_radial: 0.57939,
+        last_io_is_write: true,
+        last_io_age_ms: 14.2,
+    };
+
+    let json = original.to_json();
+    assert!(!json.contains('\n'));
+    let parsed = TelemetrySnapshot::from_json(&json).expect("valid telemetry JSON");
+    assert_eq!(parsed.preset_id, original.preset_id);
+    assert_eq!(parsed.display_name, original.display_name);
+    assert_eq!(parsed.year, original.year);
+    assert!((parsed.rpm - original.rpm).abs() < 0.05);
+    assert!((parsed.platter_angle - original.platter_angle).abs() < 1e-4);
+    assert_eq!(parsed.current_cylinder, original.current_cylinder);
+    assert_eq!(parsed.total_cylinders, original.total_cylinders);
+    assert!((parsed.radial_pos - original.radial_pos).abs() < 1e-4);
+    assert_eq!(parsed.target_cylinder, original.target_cylinder);
+    assert_eq!(parsed.op_state, OpState::Seek);
+    assert_eq!(parsed.active_zone, 6);
+    assert_eq!(parsed.total_zones, 16);
+    assert_eq!(parsed.active_head, 2);
+    assert!((parsed.iops - original.iops).abs() < 0.1);
+    assert!((parsed.throughput_mb_s - original.throughput_mb_s).abs() < 0.01);
+    assert!((parsed.last_seek_ms - original.last_seek_ms).abs() < 0.01);
+    assert_eq!(parsed.reads, 420);
+    assert_eq!(parsed.writes, 135);
+    assert_eq!(parsed.cache_hits, 99);
+    assert_eq!(parsed.read_pulse, 420);
+    assert_eq!(parsed.write_pulse, 135);
+    assert!(parsed.last_io_is_write);
+}
+
+#[test]
+fn test_lock_free_telemetry_and_control_stream() {
+    let path = temp_path("telemetry_ctrl.img");
+    let total_sectors = 131_072; // 64 MiB test disk
+    let disk = SparseDisk::open_or_create(&path, total_sectors).unwrap();
+    let preset = find_preset("quantum-fireball").unwrap();
+    let physics = DrivePhysics::new(preset.clone(), total_sectors, None);
+    let engine = Arc::new(Mutex::new(DriveEngine::new(
+        disk,
+        physics,
+        0, // disable cache so every I/O hits simulated mechanics
+        AudioHandle::disabled(),
+        false,
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let ctrl = ControlServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&engine),
+        None,
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let addr = ctrl.local_addr();
+
+    // Initially parked.
+    let s0 = fetch_telemetry(addr).expect("initial TELEMETRY snapshot");
+    assert_eq!(s0.preset_id, "quantum-fireball");
+    assert_eq!(s0.op_state, OpState::Parked);
+    assert_eq!(s0.rpm, 0.0);
+
+    // Trigger a write near the inner zone and verify pulses, radial position, and IOPS update.
+    {
+        let mut eng = engine.lock().unwrap();
+        let data = vec![0x5Au8; 16 * SECTOR_SIZE];
+        let lba = (total_sectors - 64) as u32;
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x2A; // WRITE(10)
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        cdb[7..9].copy_from_slice(&16u16.to_be_bytes());
+        let resp = eng.execute_cdb(0, &cdb, &data);
+        assert_eq!(resp.status, 0);
+    }
+
+    let s1 = fetch_telemetry(addr).expect("post-write TELEMETRY snapshot");
+    assert_eq!(s1.writes, 1);
+    assert_eq!(s1.write_pulse, 1);
+    assert!(s1.last_io_is_write);
+    assert!(s1.target_radial_pos > 0.85, "expected inner-zone radial > 0.85, got {}", s1.target_radial_pos);
+    assert!(s1.iops > 0.0);
+
+    // Open a live STREAM subscription and prove it delivers snapshots EVEN WHILE `engine.lock()`
+    // is held by another thread (verifying lock-free non-blocking telemetry!).
+    let mut reader = open_telemetry_stream(addr, 60).expect("open STREAM 60");
+    {
+        let _held_lock = engine.lock().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("receive streamed snapshot while engine locked");
+        let streamed = TelemetrySnapshot::from_json(&line).expect("valid streamed JSON");
+        assert_eq!(streamed.preset_id, "quantum-fireball");
+        assert_eq!(streamed.writes, 1);
+
+        // Single-shot TELEMETRY must also succeed without blocking while engine is locked.
+        let nonblocking = fetch_telemetry(addr).expect("TELEMETRY while engine locked");
+        assert_eq!(nonblocking.writes, 1);
+    }
+
+    // Existing STATUS and SWITCH commands must remain fully compatible while STREAM is active.
+    let sw = send_control_command(addr, "SWITCH wd-caviar").expect("SWITCH wd-caviar");
+    assert!(sw.starts_with("OK switched to wd-caviar"), "unexpected reply: {sw}");
+    let st = send_control_command(addr, "STATUS").expect("STATUS");
+    assert!(st.starts_with("OK wd-caviar"), "unexpected STATUS: {st}");
+
+    // Read a few streamed lines until the switched preset appears.
+    let mut saw_caviar = false;
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_ok() {
+            if let Ok(snap) = TelemetrySnapshot::from_json(&line) {
+                if snap.preset_id == "wd-caviar" {
+                    saw_caviar = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_caviar, "expected STREAM to reflect live preset switch to wd-caviar");
+
+    drop(reader);
+    shutdown.store(true, Ordering::SeqCst);
+    ctrl.join();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_actuator_head_kinematics_stays_on_track_radius() {
+    use eframe::egui::Pos2;
+
+    let platter_center = Pos2::new(260.0, 230.0);
+    let pivot = Pos2::new(112.0, 445.0);
+    let arm_len = 232.0;
+    let r_outer = 192.0;
+    let r_inner = 74.0;
+
+    for step in 0..=10 {
+        let frac = step as f32 / 10.0;
+        let r_track = r_outer - frac * (r_outer - r_inner);
+        let head = solve_actuator_head_pos(platter_center, pivot, arm_len, r_track);
+        let dist_to_center = (head - platter_center).length();
+        let dist_to_pivot = (head - pivot).length();
+        assert!(
+            (dist_to_center - r_track).abs() < 0.25,
+            "head distance to platter center ({dist_to_center}) should match r_track ({r_track})"
+        );
+        assert!(
+            (dist_to_pivot - arm_len).abs() < 0.25,
+            "head distance to pivot ({dist_to_pivot}) should match arm_len ({arm_len})"
+        );
+    }
 }

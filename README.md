@@ -19,6 +19,10 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
   - Spindle spin-up/spin-down pitch ramps sweeping naturally through chassis modes, with independent `--spindle-volume` control.
   - Polyphonic voice-coil actuator recoil and braking impulses scaled by seek distance and actuator velocity (rapid crisp ticks during defrag/boot, weighty chassis-resonant clacks on full-stroke seeks).
   - Distinct two-stage head-park ramp clunk and latch snap on spin-down.
+- **Live mechanical hard drive visualizer (`spindlesim viz` / `--viz`)**:
+  - Compact, resizable native cutaway window showing the brushed-aluminum chassis, spinning metallic platter synced to live RPM, ZBR zone rings, glowing cyan read and amber write track highlights, and pivoting voice-coil actuator arm sweeping smoothly across cylinders.
+  - Connects over the local loopback control socket (`TELEMETRY` / `STREAM`) without blocking iSCSI I/O or audio, so you can open or close the visualizer anytime without restarting `spindlesim` or VirtualBox.
+  - Includes a live telemetry bar (active model, RPM, cylinder, ZBR zone, last seek time, IOPS/throughput, activity LED) and clickable preset buttons (`1`–`4`) to switch drive models on the fly.
 - **Live on-the-fly drive preset switching**:
   - Switch between all four 2000-era drive models while Windows XP is running without dropping the iSCSI session or restarting the VM.
   - Works both via local CLI control (`spindlesim switch <preset>` / `spindlesim status`) for background runs and via interactive terminal keys (`1`–`4`, `p` / `?`) when attached to a TTY.
@@ -71,7 +75,8 @@ Audio playback uses WASAPI natively via `cpal`, and sparse backing files automat
    - `--cache-mb <mib>` — set drive cache size (`0` disables cache for pure raw mechanical latency)
    - `--volume <0.0..2.0>` / `--spindle-volume <0.0..2.0>` — adjust master and spindle whine levels
    - `--listen <ip:port>` — default `127.0.0.1:3260`
-   - `--control <ip:port>` — loopback control socket for live preset switching (default `127.0.0.1:3261`; pass `--no-control` to disable)
+   - `--control <ip:port>` — loopback control socket for live preset switching and visualizer telemetry (default `127.0.0.1:3261`; pass `--no-control` to disable)
+   - `--viz` — launch the live mechanical hard drive visualizer window alongside the simulator
    - `--iqn <iqn>` — default `iqn.2000-01.local.spindlesim:hdd0`
    - `--wav-out <file.wav>` — record live synthesized audio to a 16-bit PCM WAV file
    - `--demo-wav --wav-out demo.wav` — render a standalone 9.5-second acoustic test WAV (spin-up, idle, short defrag seeks, long seeks, head park and spin-down) without starting the iSCSI server
@@ -83,13 +88,14 @@ Audio playback uses WASAPI natively via `cpal`, and sparse backing files automat
    - **From any terminal (works when `spindlesim` is running in the background):**
 
      ```bash
+     spindlesim viz                       # open the live mechanical HDD visualizer window
      spindlesim switch wd-caviar          # switch to 5400 RPM Western Digital Caviar
      spindlesim switch ibm-deskstar-75gxp # switch to 7200 RPM IBM Deskstar 75GXP
      spindlesim switch 2                  # or use preset number 1-4
      spindlesim status                    # inspect active preset, RPM, and I/O counters
      ```
 
-     Use `--control <ip:port>` if you started the simulator with a non-default `--control` address.
+     Use `--control <ip:port>` if you started the simulator with a non-default `--control` address. You can also launch both together with `spindlesim --viz --preset quantum-fireball --disk ./winxp-30gb.img`.
 
    - **Interactive terminal keybinds** (when `spindlesim` is running in a foreground TTY):
      - `1` — `quantum-fireball` (7200 RPM)

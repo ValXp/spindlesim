@@ -1,9 +1,11 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::audio::AudioHandle;
 use crate::physics::{DriveCache, DrivePhysics, IoTiming, MechanicalEvent, SpindleState};
 use crate::presets::DrivePreset;
 use crate::storage::{SparseDisk, SECTOR_SIZE};
+use crate::telemetry::TelemetryHub;
 
 pub const STATUS_GOOD: u8 = 0x00;
 pub const STATUS_CHECK_CONDITION: u8 = 0x02;
@@ -55,6 +57,7 @@ pub struct DriveEngine {
     pub physics: DrivePhysics,
     pub cache: DriveCache,
     pub audio: AudioHandle,
+    pub telemetry: Arc<TelemetryHub>,
     pub serial_number: String,
     pub simulate_delay: bool,
     pub stats: DriveStats,
@@ -97,11 +100,18 @@ impl DriveEngine {
         simulate_delay: bool,
     ) -> Self {
         let serial_number = format!("{}-0001", physics.preset.serial_prefix);
+        let telemetry = Arc::new(TelemetryHub::new(
+            &physics.preset,
+            physics.geometry.total_cylinders,
+            physics.geometry.zones.len(),
+            physics.geometry.rpm,
+        ));
         Self {
             disk,
             physics,
             cache: DriveCache::new(cache_mb),
             audio,
+            telemetry,
             serial_number,
             simulate_delay,
             stats: DriveStats::default(),
@@ -109,15 +119,37 @@ impl DriveEngine {
         }
     }
 
+    pub fn telemetry_hub(&self) -> Arc<TelemetryHub> {
+        Arc::clone(&self.telemetry)
+    }
+
+    fn forward_spindle_events(&self, events: &[MechanicalEvent]) {
+        for ev in events {
+            match *ev {
+                MechanicalEvent::SpinUp {
+                    target_rpm,
+                    duration_secs,
+                } => self.telemetry.record_spin_up(target_rpm, duration_secs),
+                MechanicalEvent::SpinDown {
+                    from_rpm,
+                    duration_secs,
+                } => self.telemetry.record_spin_down(from_rpm, duration_secs),
+                _ => {}
+            }
+        }
+    }
+
     pub fn spin_up_now(&mut self) {
         let mut events = Vec::new();
         self.physics.spin_up(&mut events);
+        self.forward_spindle_events(&events);
         self.audio.send_all(&events);
     }
 
     pub fn spin_down_now(&mut self) {
         let mut events = Vec::new();
         self.physics.spin_down(&mut events);
+        self.forward_spindle_events(&events);
         self.audio.send_all(&events);
     }
 
@@ -137,6 +169,21 @@ impl DriveEngine {
 
         let mut events = Vec::new();
         self.physics.switch_preset(preset, None, &mut events);
+        let ramp_secs = events
+            .iter()
+            .find_map(|ev| match *ev {
+                MechanicalEvent::SwitchProfile { ramp_secs, .. } => Some(ramp_secs),
+                _ => None,
+            })
+            .unwrap_or(0.15);
+        self.telemetry.record_preset_switch(
+            &self.physics.preset,
+            self.physics.geometry.rpm,
+            ramp_secs,
+            self.physics.geometry.total_cylinders,
+            self.physics.geometry.zones.len(),
+            self.physics.current_cylinder,
+        );
         self.audio.send_all(&events);
         self.status()
     }
@@ -274,6 +321,7 @@ impl DriveEngine {
     fn handle_test_unit_ready(&mut self) -> ScsiResponse {
         let mut events = Vec::new();
         self.physics.spin_up(&mut events);
+        self.forward_spindle_events(&events);
         self.audio.send_all(&events);
         ScsiResponse::good(Vec::new(), Duration::ZERO, None)
     }
@@ -445,6 +493,7 @@ impl DriveEngine {
         let mut events = Vec::new();
         let delay = if start {
             let ms = self.physics.spin_up(&mut events);
+            self.forward_spindle_events(&events);
             self.audio.send_all(&events);
             if self.simulate_delay {
                 Duration::from_secs_f64((ms / 1000.0).max(0.0))
@@ -455,6 +504,7 @@ impl DriveEngine {
             let _ = self.disk.sync();
             self.cache.clear_dirty();
             self.physics.spin_down(&mut events);
+            self.forward_spindle_events(&events);
             self.audio.send_all(&events);
             Duration::ZERO
         };
@@ -483,6 +533,18 @@ impl DriveEngine {
                 cache_hit: true,
                 ..IoTiming::default()
             };
+            self.telemetry.record_io(
+                false,
+                true,
+                self.physics.current_cylinder,
+                self.physics.current_cylinder,
+                self.physics.geometry.total_cylinders,
+                0,
+                self.physics.current_head,
+                0.0,
+                timing.total_ms(),
+                byte_len as u64,
+            );
             let delay = if self.simulate_delay {
                 timing.total_duration()
             } else {
@@ -512,9 +574,23 @@ impl DriveEngine {
             }
         }
 
+        let from_cyl = self.physics.current_cylinder;
         let mut events = Vec::new();
         let timing = self.physics.simulate_io(lba, count, &mut events);
+        self.forward_spindle_events(&events);
         self.audio.send_all(&events);
+        self.telemetry.record_io(
+            false,
+            false,
+            from_cyl,
+            self.physics.current_cylinder,
+            self.physics.geometry.total_cylinders,
+            timing.target_zone,
+            self.physics.current_head,
+            timing.seek_ms,
+            timing.total_ms(),
+            byte_len as u64,
+        );
 
         self.stats.reads += 1;
         self.stats.bytes_read += byte_len as u64;
@@ -561,14 +637,41 @@ impl DriveEngine {
         let mut events: Vec<MechanicalEvent> = Vec::new();
         let timing = if cache_hit {
             self.stats.cache_hits += 1;
-            IoTiming {
+            let t = IoTiming {
                 transfer_ms: 0.08,
                 cache_hit: true,
                 ..IoTiming::default()
-            }
+            };
+            self.telemetry.record_io(
+                true,
+                true,
+                self.physics.current_cylinder,
+                self.physics.current_cylinder,
+                self.physics.geometry.total_cylinders,
+                0,
+                self.physics.current_head,
+                0.0,
+                t.total_ms(),
+                expected_bytes as u64,
+            );
+            t
         } else {
+            let from_cyl = self.physics.current_cylinder;
             let t = self.physics.simulate_io(lba, count, &mut events);
+            self.forward_spindle_events(&events);
             self.audio.send_all(&events);
+            self.telemetry.record_io(
+                true,
+                false,
+                from_cyl,
+                self.physics.current_cylinder,
+                self.physics.geometry.total_cylinders,
+                t.target_zone,
+                self.physics.current_head,
+                t.seek_ms,
+                t.total_ms(),
+                expected_bytes as u64,
+            );
             t
         };
 
@@ -591,9 +694,23 @@ impl DriveEngine {
         if lba.saturating_add(count) > self.disk.total_sectors() {
             return self.record_sense(0x05, 0x21, 0x00);
         }
+        let from_cyl = self.physics.current_cylinder;
         let mut events = Vec::new();
         let timing = self.physics.simulate_io(lba, count, &mut events);
+        self.forward_spindle_events(&events);
         self.audio.send_all(&events);
+        self.telemetry.record_io(
+            false,
+            false,
+            from_cyl,
+            self.physics.current_cylinder,
+            self.physics.geometry.total_cylinders,
+            timing.target_zone,
+            self.physics.current_head,
+            timing.seek_ms,
+            timing.total_ms(),
+            count * SECTOR_SIZE as u64,
+        );
         let delay = if self.simulate_delay {
             timing.total_duration()
         } else {
@@ -607,6 +724,7 @@ impl DriveEngine {
             return self.record_sense(0x03, 0x0C, 0x00);
         }
         self.cache.clear_dirty();
+        self.telemetry.record_flush();
         ScsiResponse::good(Vec::new(), Duration::ZERO, None)
     }
 }
