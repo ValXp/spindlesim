@@ -15,10 +15,10 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
   - Calibrated non-linear voice-coil seek curve (square-root acceleration phase for short seeks, linear coast phase for long seeks) matching track-to-track, average, and full-stroke specs.
   - Head-switch time, spindle spin-up/spin-down state machine, and optional toggleable drive buffer cache (2 MiB default, `--cache-mb 0` to disable).
 - **Real-time synthesized HDD audio (`cpal`) + WAV renderer**:
-  - Spindle spin-up pitch ramp, motor harmonics, and bearing resonance pass-through.
-  - Continuous ball-bearing spindle whine and low-frequency rumble with independent `--spindle-volume` control.
-  - Polyphonic actuator seek clicks and crunches scaled by seek distance and actuator velocity (rapid light ticks during defrag/boot, deeper clacks on full-stroke seeks).
-  - Distinct head-park latch clunk on spin-down.
+  - Structure-borne mechanical excitation (3-phase spindle motor harmonics, pre-FDB ball-bearing whine, and low-frequency bearing-roughness rumble—without unrealistic high-frequency airflow hiss) coupled into a 2000s stamped-steel drive-cage and ATX PC chassis modal resonance filter bank (185/345/565 Hz panel and cage modes plus subtle 1340 Hz sheet-metal cage ring on hard seeks).
+  - Spindle spin-up/spin-down pitch ramps sweeping naturally through chassis modes, with independent `--spindle-volume` control.
+  - Polyphonic voice-coil actuator recoil and braking impulses scaled by seek distance and actuator velocity (rapid crisp ticks during defrag/boot, weighty chassis-resonant clacks on full-stroke seeks).
+  - Distinct two-stage head-park ramp clunk and latch snap on spin-down.
 - **Live on-the-fly drive preset switching**:
   - Switch between all four 2000-era drive models while Windows XP is running without dropping the iSCSI session or restarting the VM.
   - Works both via local CLI control (`spindlesim switch <preset>` / `spindlesim status`) for background runs and via interactive terminal keys (`1`–`4`, `p` / `?`) when attached to a TTY.

@@ -9,16 +9,20 @@ pub struct AcousticProfile {
     pub whine_harmonic: f32,
     /// Secondary bearing resonance harmonic multiplier.
     pub whine_harmonic_2: f32,
-    /// Low-frequency bearing rumble level.
+    /// Low-frequency bearing-roughness rumble level.
     pub rumble_gain: f32,
-    /// Primary chassis resonance frequency in Hz during actuator seeks.
+    /// Primary actuator recoil body frequency in Hz during seeks.
     pub seek_body_hz: f32,
-    /// Metallic click/clack brightness frequency in Hz.
+    /// Damped internal metallic click brightness frequency in Hz.
     pub seek_click_hz: f32,
     /// Relative loudness of actuator seeks.
     pub seek_gain: f32,
     /// Decay sharpness of seek transients (higher = crisper/drier click).
     pub seek_damping: f32,
+    /// Structure-borne coupling strength into the stamped-steel drive cage / PC chassis.
+    pub chassis_coupling: f32,
+    /// Subtle metallic steel-cage ring excitation on hard seeks and head-park.
+    pub cage_ring_gain: f32,
 }
 
 /// Complete mechanical, geometric, SCSI identity, and acoustic specification of a drive preset.
@@ -94,11 +98,13 @@ pub const PRESETS: &[DrivePreset] = &[
             whine_gain: 0.24,
             whine_harmonic: 7.0,
             whine_harmonic_2: 12.0,
-            rumble_gain: 0.16,
-            seek_body_hz: 620.0,
-            seek_click_hz: 2650.0,
+            rumble_gain: 0.18,
+            seek_body_hz: 560.0,
+            seek_click_hz: 2450.0,
             seek_gain: 0.95,
             seek_damping: 1.15,
+            chassis_coupling: 1.00,
+            cage_ring_gain: 0.22,
         },
     },
     DrivePreset {
@@ -126,11 +132,13 @@ pub const PRESETS: &[DrivePreset] = &[
             whine_gain: 0.22,
             whine_harmonic: 6.0,
             whine_harmonic_2: 10.5,
-            rumble_gain: 0.20,
-            seek_body_hz: 490.0,
-            seek_click_hz: 2100.0,
-            seek_gain: 1.0,
-            seek_damping: 0.92,
+            rumble_gain: 0.23,
+            seek_body_hz: 450.0,
+            seek_click_hz: 1950.0,
+            seek_gain: 1.02,
+            seek_damping: 0.90,
+            chassis_coupling: 1.18,
+            cage_ring_gain: 0.18,
         },
     },
     DrivePreset {
@@ -155,14 +163,16 @@ pub const PRESETS: &[DrivePreset] = &[
         spin_down_secs: 2.8,
         default_cache_mb: 2,
         acoustic: AcousticProfile {
-            whine_gain: 0.28,
+            whine_gain: 0.29,
             whine_harmonic: 8.0,
             whine_harmonic_2: 14.0,
             rumble_gain: 0.14,
-            seek_body_hz: 780.0,
-            seek_click_hz: 3200.0,
+            seek_body_hz: 680.0,
+            seek_click_hz: 2950.0,
             seek_gain: 0.88,
             seek_damping: 1.35,
+            chassis_coupling: 0.88,
+            cage_ring_gain: 0.30,
         },
     },
     DrivePreset {
@@ -190,11 +200,13 @@ pub const PRESETS: &[DrivePreset] = &[
             whine_gain: 0.20,
             whine_harmonic: 7.0,
             whine_harmonic_2: 11.0,
-            rumble_gain: 0.22,
-            seek_body_hz: 410.0,
-            seek_click_hz: 1750.0,
-            seek_gain: 0.85,
+            rumble_gain: 0.25,
+            seek_body_hz: 390.0,
+            seek_click_hz: 1650.0,
+            seek_gain: 0.86,
             seek_damping: 0.85,
+            chassis_coupling: 1.12,
+            cage_ring_gain: 0.14,
         },
     },
 ];

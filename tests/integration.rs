@@ -1011,3 +1011,120 @@ fn test_live_preset_switch_over_control_socket_without_iscsi_disconnect() {
     control.join();
     let _ = std::fs::remove_file(&disk_path);
 }
+
+fn band_rms_energy(samples: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -> f32 {
+    let n = samples.len();
+    let bin_hz = sample_rate / n as f32;
+    let k_lo = ((f_lo / bin_hz).ceil() as usize).max(1);
+    let k_hi = ((f_hi / bin_hz).floor() as usize).min(n / 2);
+    let mut power = 0.0f64;
+    for k in k_lo..=k_hi {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let step = std::f64::consts::TAU * k as f64 / n as f64;
+        for (i, &x) in samples.iter().enumerate() {
+            // Hann window to avoid spectral leakage.
+            let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / n as f64).cos());
+            let v = x as f64 * w;
+            let angle = step * i as f64;
+            re += v * angle.cos();
+            im -= v * angle.sin();
+        }
+        power += (re * re + im * im) / ((n as f64) * (n as f64));
+    }
+    power.sqrt() as f32
+}
+
+#[test]
+fn test_structure_borne_spectral_balance_and_no_hiss_all_presets() {
+    let sr = 44_100.0f32;
+    let mut idle_low_mid_by_preset = Vec::new();
+    let mut seek_high_ratio_by_preset = Vec::new();
+
+    for preset in PRESETS {
+        let mut synth = HddSynth::new(sr, preset.acoustic, 0.85, 0.70);
+        synth.apply_event(MechanicalEvent::SpinUp {
+            target_rpm: preset.rpm,
+            duration_secs: 0.25,
+        });
+
+        // Spin up and settle into steady idle.
+        for _ in 0..22_050 {
+            let s = synth.next_sample();
+            assert!(s.is_finite() && s.abs() < 1.0, "non-finite or clipped sample on {}", preset.id);
+        }
+
+        // Capture steady-state idle window (2048 samples ~46 ms, bin width ~21.5 Hz).
+        let mut idle_buf = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            let s = synth.next_sample();
+            assert!(s.is_finite() && s.abs() < 1.0);
+            idle_buf.push(s);
+        }
+
+        let idle_chassis = band_rms_energy(&idle_buf, sr, 80.0, 700.0);
+        let idle_hiss = band_rms_energy(&idle_buf, sr, 2200.0, 8000.0);
+        assert!(
+            idle_chassis > 0.005,
+            "{}: expected audible structure-borne chassis/spindle hum, got {idle_chassis}",
+            preset.id
+        );
+        assert!(
+            idle_hiss < idle_chassis * 0.08,
+            "{}: high-frequency hiss ({idle_hiss}) should be >22 dB below chassis/spindle band ({idle_chassis})",
+            preset.id
+        );
+        idle_low_mid_by_preset.push((preset.id, idle_chassis));
+
+        // Fire a heavy seek and capture 2048 samples (~46 ms) covering accel + braking + chassis ring.
+        synth.apply_event(MechanicalEvent::Seek {
+            distance_cylinders: 10_000,
+            distance_fraction: 0.80,
+            duration_ms: 15.0,
+            velocity_norm: 0.92,
+        });
+        let mut seek_buf = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            let s = synth.next_sample();
+            assert!(s.is_finite() && s.abs() < 1.0);
+            seek_buf.push(s);
+        }
+
+        let seek_chassis = band_rms_energy(&seek_buf, sr, 150.0, 650.0);
+        let seek_click = band_rms_energy(&seek_buf, sr, 1000.0, 3400.0);
+        let seek_ultra_hi = band_rms_energy(&seek_buf, sr, 5000.0, 12000.0);
+        assert!(
+            seek_chassis > idle_chassis * 1.4,
+            "{}: heavy seek should strongly excite 150-650 Hz chassis resonance ({seek_chassis} vs idle {idle_chassis})",
+            preset.id
+        );
+        assert!(
+            seek_click > idle_hiss * 4.0,
+            "{}: seek click/cage ring ({seek_click}) should stand out cleanly",
+            preset.id
+        );
+        assert!(
+            seek_ultra_hi < seek_chassis * 0.12,
+            "{}: ultra-high-frequency fizz ({seek_ultra_hi}) should stay suppressed below chassis body ({seek_chassis})",
+            preset.id
+        );
+        seek_high_ratio_by_preset.push((preset.id, seek_click / seek_chassis));
+    }
+
+    // Verify distinct acoustic character across presets: IBM Deskstar 75GXP should be
+    // crisper/brighter relative to chassis body than the heavier Maxtor DiamondMax.
+    let ibm_ratio = seek_high_ratio_by_preset
+        .iter()
+        .find(|(id, _)| *id == "ibm-deskstar-75gxp")
+        .unwrap()
+        .1;
+    let maxtor_ratio = seek_high_ratio_by_preset
+        .iter()
+        .find(|(id, _)| *id == "maxtor-diamondmax")
+        .unwrap()
+        .1;
+    assert!(
+        ibm_ratio > maxtor_ratio * 1.15,
+        "expected IBM Deskstar ({ibm_ratio:.3}) to have crisper click-to-body ratio than Maxtor ({maxtor_ratio:.3})"
+    );
+}
