@@ -35,8 +35,8 @@ pub fn run_visualizer(backend: VizBackend) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("spindlesim — Mechanical HDD Visualizer")
-            .with_inner_size([520.0, 680.0])
-            .with_min_inner_size([380.0, 500.0])
+            .with_inner_size([520.0, 720.0])
+            .with_min_inner_size([380.0, 540.0])
             .with_resizable(true),
         ..Default::default()
     };
@@ -190,6 +190,20 @@ impl SourceHandle {
         }
     }
 
+    fn request_turbo_toggle(&self) {
+        match self {
+            Self::Remote { control_addr, .. } => {
+                let addr = *control_addr;
+                thread::spawn(move || {
+                    let _ = send_control_command(addr, "TURBO TOGGLE");
+                });
+            }
+            Self::Local { telemetry, .. } => {
+                telemetry.toggle_turbo();
+            }
+        }
+    }
+
     fn shutdown_on_close(&self) {
         match self {
             Self::Remote { stop, .. } => {
@@ -232,6 +246,16 @@ impl SpindleVizApp {
             self.source.request_preset_switch(preset.id);
             self.status_toast = Some((format!("Switching to {}", preset.display_name), Instant::now()));
         }
+    }
+
+    fn toggle_turbo(&mut self, currently_on: bool) {
+        self.source.request_turbo_toggle();
+        let msg = if currently_on {
+            "Host SSD Turbo OFF — vintage timing resumed"
+        } else {
+            "Host SSD Turbo ON — full host SSD speed"
+        };
+        self.status_toast = Some((msg.to_string(), Instant::now()));
     }
 
     fn update_animation(&mut self, snap: Option<&TelemetrySnapshot>, now: Instant) {
@@ -309,7 +333,11 @@ impl eframe::App for SpindleVizApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Keyboard shortcuts 1-4 for instant preset switching.
+        let now = Instant::now();
+        let (snap_opt, connected) = self.source.poll_snapshot();
+        let turbo_on = snap_opt.as_ref().map(|s| s.turbo).unwrap_or(false);
+
+        // Keyboard shortcuts: 1-4 for preset switching, T for Host SSD Turbo toggle.
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Num1) {
                 self.switch_preset(0);
@@ -319,18 +347,18 @@ impl eframe::App for SpindleVizApp {
                 self.switch_preset(2);
             } else if i.key_pressed(egui::Key::Num4) {
                 self.switch_preset(3);
+            } else if i.key_pressed(egui::Key::T) {
+                self.toggle_turbo(turbo_on);
             }
         });
 
-        let now = Instant::now();
-        let (snap_opt, connected) = self.source.poll_snapshot();
         self.update_animation(snap_opt.as_ref(), now);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::from_rgb(11, 13, 17)).inner_margin(12.0))
             .show(ui, |ui| {
                 let avail = ui.available_size();
-                let dock_height = 156.0f32.min(avail.y * 0.34).max(134.0);
+                let dock_height = 198.0f32.min(avail.y * 0.39).max(174.0);
                 let canvas_height = (avail.y - dock_height - 10.0).max(200.0);
 
                 // Top section: Mechanical HDD cutaway canvas.
@@ -351,15 +379,17 @@ impl eframe::App for SpindleVizApp {
 
                 ui.add_space(10.0);
 
-                // Bottom section: Compact iOS-inspired telemetry & preset dock.
-                if let Some(clicked_idx) = draw_telemetry_dock(
+                // Bottom section: Compact iOS-inspired telemetry, preset & Host SSD turbo dock.
+                match draw_telemetry_dock(
                     ui,
                     snap_opt.as_ref(),
                     connected,
                     self.status_toast.as_ref(),
                     now,
                 ) {
-                    self.switch_preset(clicked_idx);
+                    DockAction::SwitchPreset(idx) => self.switch_preset(idx),
+                    DockAction::ToggleTurbo => self.toggle_turbo(turbo_on),
+                    DockAction::None => {}
                 }
             });
 
@@ -507,16 +537,27 @@ fn draw_hdd_cutaway(
         Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
     );
 
-    // Subtle stamped serial/era engraving in top-right interior corner of chassis.
-    let label_text = snap
-        .map(|s| format!("{} RPM", s.target_rpm.round() as u32))
-        .unwrap_or_else(|| "STANDBY".to_string());
+    // Subtle stamped serial/era engraving in bottom-right interior corner of chassis.
+    let (label_text, label_color) = match snap {
+        Some(s) if s.turbo => (
+            "HOST SSD TURBO".to_string(),
+            Color32::from_rgba_unmultiplied(52, 211, 153, 215),
+        ),
+        Some(s) => (
+            format!("{} RPM", s.target_rpm.round() as u32),
+            Color32::from_rgba_unmultiplied(150, 165, 188, 95),
+        ),
+        None => (
+            "STANDBY".to_string(),
+            Color32::from_rgba_unmultiplied(150, 165, 188, 95),
+        ),
+    };
     painter.text(
         Pos2::new(cavity.right() - cw * 0.03, cavity.bottom() - cw * 0.03),
         Align2::RIGHT_BOTTOM,
         label_text,
         FontId::monospace((cw * 0.026).clamp(9.0, 13.0)),
-        Color32::from_rgba_unmultiplied(150, 165, 188, 95),
+        label_color,
     );
 
     // Draw spinning metallic platter with anisotropic radial sheen.
@@ -977,18 +1018,32 @@ fn draw_arc(
     painter.add(Shape::line(pts, stroke));
 }
 
+enum DockAction {
+    None,
+    SwitchPreset(usize),
+    ToggleTurbo,
+}
+
 fn draw_telemetry_dock(
     ui: &mut egui::Ui,
     snap: Option<&TelemetrySnapshot>,
     connected: bool,
     toast: Option<&(String, Instant)>,
     now: Instant,
-) -> Option<usize> {
-    let mut clicked_preset = None;
+) -> DockAction {
+    let mut action = DockAction::None;
+    let turbo_on = snap.map(|s| s.turbo).unwrap_or(false);
 
     egui::Frame::new()
         .fill(Color32::from_rgb(20, 24, 32))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
+        .stroke(Stroke::new(
+            1.0,
+            if turbo_on {
+                Color32::from_rgba_unmultiplied(52, 211, 153, 85)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+            },
+        ))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -997,6 +1052,7 @@ fn draw_telemetry_dock(
                 let (led_color, state_label) = match (connected, snap) {
                     (false, _) => (Color32::from_rgb(100, 116, 139), "OFFLINE"),
                     (true, None) => (Color32::from_rgb(100, 116, 139), "SYNC"),
+                    (true, Some(s)) if s.turbo => (Color32::from_rgb(52, 211, 153), "SSD TURBO"),
                     (true, Some(s)) => match s.op_state {
                         OpState::Read => (Color32::from_rgb(34, 211, 238), "READ"),
                         OpState::Write => (Color32::from_rgb(245, 158, 11), "WRITE"),
@@ -1021,11 +1077,14 @@ fn draw_telemetry_dock(
                 let model_name = snap
                     .map(|s| s.display_name.as_str())
                     .unwrap_or("spindlesim (disconnected)");
-                ui.label(
-                    egui::RichText::new(model_name)
-                        .size(13.5)
-                        .strong()
-                        .color(Color32::from_rgb(241, 245, 249)),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(model_name)
+                            .size(13.5)
+                            .strong()
+                            .color(Color32::from_rgb(241, 245, 249)),
+                    )
+                    .truncate(),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1077,15 +1136,19 @@ fn draw_telemetry_dock(
                 (
                     format!("{} / {}", s.current_cylinder, s.total_cylinders),
                     format!("Z{:02} / {}", s.active_zone + 1, s.total_zones),
-                    format!("{:.1} ms", s.last_seek_ms),
-                    format!("{:.0}/s · {:.1} MB/s", s.iops, s.throughput_mb_s),
+                    if s.turbo {
+                        "BYPASS".to_string()
+                    } else {
+                        format!("{:.1} ms", s.last_seek_ms)
+                    },
+                    format!("{:.0}/s · {:.1}M/s", s.iops, s.throughput_mb_s),
                 )
             } else {
                 (
                     "—".to_string(),
                     "—".to_string(),
                     "—".to_string(),
-                    "0/s · 0.0 MB/s".to_string(),
+                    "0/s · 0.0M/s".to_string(),
                 )
             };
 
@@ -1142,10 +1205,50 @@ fn draw_telemetry_dock(
                         .on_hover_text(format!("{} ({})", preset.display_name, preset.year))
                         .clicked()
                     {
-                        clicked_preset = Some(idx);
+                        action = DockAction::SwitchPreset(idx);
                     }
                 }
             });
+
+            ui.add_space(7.0);
+
+            // Row 4: Full-width clickable Host SSD (Turbo) bypass toggle bar (shortcut: T).
+            let (turbo_fill, turbo_stroke, turbo_label, turbo_text_col) = if turbo_on {
+                (
+                    Color32::from_rgb(15, 52, 40),
+                    Stroke::new(1.4, Color32::from_rgb(52, 211, 153)),
+                    "Host SSD (Turbo): ON  —  Full Host SSD Speed   [T]",
+                    Color32::from_rgb(167, 243, 208),
+                )
+            } else {
+                (
+                    Color32::from_rgb(26, 31, 41),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                    "Host SSD (Turbo): OFF  —  Click for Full Host SSD Speed   [T]",
+                    Color32::from_rgb(186, 198, 214),
+                )
+            };
+
+            let turbo_btn = egui::Button::new(
+                egui::RichText::new(turbo_label)
+                    .size(11.5)
+                    .strong()
+                    .color(turbo_text_col),
+            )
+            .fill(turbo_fill)
+            .stroke(turbo_stroke)
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(ui.available_width(), 32.0));
+
+            if ui
+                .add(turbo_btn)
+                .on_hover_text(
+                    "Bypass vintage seek, rotational, and ZBR delays to run at full host SSD speed (press T)",
+                )
+                .clicked()
+            {
+                action = DockAction::ToggleTurbo;
+            }
 
             if let Some((msg, ts)) = toast {
                 if now.duration_since(*ts).as_secs_f32() < 2.2 {
@@ -1159,7 +1262,7 @@ fn draw_telemetry_dock(
             }
         });
 
-    clicked_preset
+    action
 }
 
 fn draw_metric_tile(ui: &mut egui::Ui, label: &str, value: &str) {

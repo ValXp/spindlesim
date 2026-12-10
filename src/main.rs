@@ -40,6 +40,15 @@ enum Command {
         #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
         control: SocketAddr,
     },
+    /// Toggle Host SSD bypass (turbo) mode on a running spindlesim instance without dropping iSCSI.
+    Turbo {
+        /// Target turbo mode: on, off, or toggle.
+        mode: String,
+
+        /// Local control address of the running spindlesim instance.
+        #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
+        control: SocketAddr,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -319,7 +328,9 @@ fn main() -> ExitCode {
         );
     }
     if interactive.active {
-        println!("  Keys:       [1-4] switch drive preset live | [p/?] show active preset");
+        println!(
+            "  Keys:       [1-4] switch drive preset live | [t] toggle Host SSD turbo | [p/?] show active preset"
+        );
     }
     println!("Ready. Press Ctrl+C to spin down and exit.");
 
@@ -433,5 +444,32 @@ fn run_subcommand(cmd: Command) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Turbo { mode, control } => {
+            let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" => "ON",
+                "off" | "0" | "false" => "OFF",
+                "toggle" => "TOGGLE",
+                other => {
+                    eprintln!("Invalid turbo mode '{other}'. Use: on, off, or toggle.");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match send_control_command(control, &format!("TURBO {normalized}")) {
+                Ok(reply) if reply.starts_with("OK ") => {
+                    println!("{}", &reply[3..]);
+                    ExitCode::SUCCESS
+                }
+                Ok(reply) => {
+                    eprintln!("{reply}");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to connect to running spindlesim control socket at {control}: {err}"
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

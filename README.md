@@ -22,7 +22,7 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
 - **Live mechanical hard drive visualizer (`spindlesim viz` / `--viz`)**:
   - Compact, resizable native cutaway window showing the brushed-aluminum chassis, spinning metallic platter synced to live RPM, ZBR zone rings, glowing cyan read and amber write track highlights, and pivoting voice-coil actuator arm sweeping smoothly across cylinders.
   - Connects over the local loopback control socket (`TELEMETRY` / `STREAM`) without blocking iSCSI I/O or audio, so you can open or close the visualizer anytime without restarting `spindlesim` or VirtualBox.
-  - Includes a live telemetry bar (active model, RPM, cylinder, ZBR zone, last seek time, IOPS/throughput, activity LED) and clickable preset buttons (`1`–`4`) to switch drive models on the fly.
+  - Includes a live telemetry bar (active model, RPM, cylinder, ZBR zone, last seek time, IOPS/throughput, activity LED), clickable preset buttons (`1`–`4`) to switch drive models on the fly, and a clickable **Host SSD (Turbo)** toggle (`t`) to temporarily bypass vintage mechanical delays during OS installation.
 - **Live on-the-fly drive preset switching**:
   - Switch between all four 2000-era drive models while Windows XP is running without dropping the iSCSI session or restarting the VM.
   - Works both via local CLI control (`spindlesim switch <preset>` / `spindlesim status`) for background runs and via interactive terminal keys (`1`–`4`, `p` / `?`) when attached to a TTY.
@@ -89,10 +89,13 @@ Audio playback uses WASAPI natively via `cpal`, and sparse backing files automat
 
      ```bash
      spindlesim viz                       # open the live mechanical HDD visualizer window
+     spindlesim turbo on                  # bypass mechanical delays for full host SSD speed
+     spindlesim turbo off                 # resume vintage seek, rotational, and ZBR timing
+     spindlesim turbo toggle              # flip Host SSD bypass on or off
      spindlesim switch wd-caviar          # switch to 5400 RPM Western Digital Caviar
      spindlesim switch ibm-deskstar-75gxp # switch to 7200 RPM IBM Deskstar 75GXP
      spindlesim switch 2                  # or use preset number 1-4
-     spindlesim status                    # inspect active preset, RPM, and I/O counters
+     spindlesim status                    # inspect active preset, RPM, turbo state, and I/O counters
      ```
 
      Use `--control <ip:port>` if you started the simulator with a non-default `--control` address. You can also launch both together with `spindlesim --viz --preset quantum-fireball --disk ./winxp-30gb.img`.
@@ -102,6 +105,7 @@ Audio playback uses WASAPI natively via `cpal`, and sparse backing files automat
      - `2` — `maxtor-diamondmax` (7200 RPM)
      - `3` — `ibm-deskstar-75gxp` (7200 RPM)
      - `4` — `wd-caviar` (5400 RPM)
+     - `t` — toggle Host SSD (Turbo) bypass on or off
      - `p` or `?` — display the active preset and keybind list
 
 3. Create and attach an era-accurate Windows XP VirtualBox VM:

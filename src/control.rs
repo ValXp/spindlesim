@@ -18,7 +18,7 @@ const MAX_STREAM_CLIENTS: usize = 16;
 /// Format a human-readable single-line summary of the active drive status.
 pub fn format_status_line(status: &DriveStatus) -> String {
     format!(
-        "{} ({}, {} RPM, {:.1} ms avg seek, {:.0}-{:.0} MB/s ZBR, {} MiB cache, spindle: {}, reads={}, writes={}, cache_hits={})",
+        "{} ({}, {} RPM, {:.1} ms avg seek, {:.0}-{:.0} MB/s ZBR, {} MiB cache, spindle: {}, turbo: {}, reads={}, writes={}, cache_hits={})",
         status.preset_id,
         status.display_name,
         status.rpm as u32,
@@ -27,6 +27,7 @@ pub fn format_status_line(status: &DriveStatus) -> String {
         status.outer_mb_s,
         status.cache_mb,
         status.spindle_state,
+        if status.turbo { "on" } else { "off" },
         status.stats.reads,
         status.stats.writes,
         status.stats.cache_hits,
@@ -178,6 +179,43 @@ fn handle_control_client(
             stream.write_all(b"\n")?;
             return stream.flush();
         }
+        if verb.eq_ignore_ascii_case("TURBO") {
+            let reply = match parts.next().map(|s| s.to_ascii_uppercase()).as_deref() {
+                Some("ON") | Some("1") | Some("TRUE") => {
+                    telemetry.set_turbo(true);
+                    println!("[control] Host SSD bypass (turbo) enabled");
+                    "OK turbo=on (Host SSD speed)".to_string()
+                }
+                Some("OFF") | Some("0") | Some("FALSE") => {
+                    telemetry.set_turbo(false);
+                    println!("[control] Host SSD bypass (turbo) disabled");
+                    "OK turbo=off (vintage mechanical timing)".to_string()
+                }
+                Some("TOGGLE") => {
+                    let now_on = telemetry.toggle_turbo();
+                    if now_on {
+                        println!("[control] Host SSD bypass (turbo) enabled");
+                        "OK turbo=on (Host SSD speed)".to_string()
+                    } else {
+                        println!("[control] Host SSD bypass (turbo) disabled");
+                        "OK turbo=off (vintage mechanical timing)".to_string()
+                    }
+                }
+                None => {
+                    if telemetry.is_turbo() {
+                        "OK turbo=on (Host SSD speed)".to_string()
+                    } else {
+                        "OK turbo=off (vintage mechanical timing)".to_string()
+                    }
+                }
+                Some(other) => {
+                    format!("ERR invalid turbo mode '{other}' (expected ON, OFF, or TOGGLE)")
+                }
+            };
+            stream.write_all(reply.as_bytes())?;
+            stream.write_all(b"\n")?;
+            return stream.flush();
+        }
         if verb.eq_ignore_ascii_case("STREAM") {
             let hz = parts
                 .next()
@@ -267,7 +305,7 @@ pub fn dispatch_control_command(
             }
         }
         other => format!(
-            "ERR unknown command '{other}' (expected STATUS, LIST, SWITCH <preset>, TELEMETRY, or STREAM [hz])"
+            "ERR unknown command '{other}' (expected STATUS, LIST, SWITCH <preset>, TURBO <on|off|toggle>, TELEMETRY, or STREAM [hz])"
         ),
     }
 }
@@ -330,6 +368,14 @@ pub fn handle_interactive_key(
                 status.rpm as u32,
                 status.avg_seek_ms
             ))
+        }
+        't' | 'T' => {
+            let enabled = engine.lock().ok()?.toggle_turbo();
+            if enabled {
+                Some("[turbo] Host SSD bypass ON (full host SSD speed, mechanical delays bypassed)".to_string())
+            } else {
+                Some("[turbo] Host SSD bypass OFF (resumed vintage mechanical delays & seek audio)".to_string())
+            }
         }
         'p' | 'P' | '?' => {
             let status = engine.lock().ok()?.status();

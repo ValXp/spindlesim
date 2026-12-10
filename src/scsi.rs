@@ -88,6 +88,7 @@ pub struct DriveStatus {
     pub cache_mb: usize,
     pub total_sectors: u64,
     pub spindle_state: &'static str,
+    pub turbo: bool,
     pub stats: DriveStats,
 }
 
@@ -121,6 +122,18 @@ impl DriveEngine {
 
     pub fn telemetry_hub(&self) -> Arc<TelemetryHub> {
         Arc::clone(&self.telemetry)
+    }
+
+    pub fn is_turbo(&self) -> bool {
+        self.telemetry.is_turbo()
+    }
+
+    pub fn set_turbo(&self, enabled: bool) -> bool {
+        self.telemetry.set_turbo(enabled)
+    }
+
+    pub fn toggle_turbo(&self) -> bool {
+        self.telemetry.toggle_turbo()
     }
 
     fn forward_spindle_events(&self, events: &[MechanicalEvent]) {
@@ -209,6 +222,7 @@ impl DriveEngine {
             cache_mb: self.cache.capacity_mb(),
             total_sectors: self.disk.total_sectors(),
             spindle_state,
+            turbo: self.telemetry.is_turbo(),
             stats: self.stats.clone(),
         }
     }
@@ -495,7 +509,7 @@ impl DriveEngine {
             let ms = self.physics.spin_up(&mut events);
             self.forward_spindle_events(&events);
             self.audio.send_all(&events);
-            if self.simulate_delay {
+            if self.simulate_delay && !self.telemetry.is_turbo() {
                 Duration::from_secs_f64((ms / 1000.0).max(0.0))
             } else {
                 Duration::ZERO
@@ -545,7 +559,7 @@ impl DriveEngine {
                 timing.total_ms(),
                 byte_len as u64,
             );
-            let delay = if self.simulate_delay {
+            let delay = if self.simulate_delay && !self.telemetry.is_turbo() {
                 timing.total_duration()
             } else {
                 Duration::ZERO
@@ -555,6 +569,33 @@ impl DriveEngine {
 
         if self.disk.read_sectors(lba, &mut buf).is_err() {
             return self.record_sense(0x03, 0x11, 0x00); // MEDIUM ERROR / UNRECOVERED READ
+        }
+
+        if self.telemetry.is_turbo() {
+            let from_cyl = self.physics.current_cylinder;
+            let chs = self.physics.geometry.lba_to_chs(lba);
+            self.physics.current_cylinder = chs.cylinder;
+            self.physics.current_head = chs.head;
+            self.telemetry.record_io(
+                false,
+                false,
+                from_cyl,
+                chs.cylinder,
+                self.physics.geometry.total_cylinders,
+                chs.zone,
+                chs.head,
+                0.0,
+                0.0,
+                byte_len as u64,
+            );
+            self.stats.reads += 1;
+            self.stats.bytes_read += byte_len as u64;
+            let timing = IoTiming {
+                target_zone: chs.zone,
+                target_cylinder: chs.cylinder,
+                ..IoTiming::default()
+            };
+            return ScsiResponse::good(buf, Duration::ZERO, Some(timing));
         }
 
         // Populate read-ahead cache segment on cache miss when enabled.
@@ -634,6 +675,33 @@ impl DriveEngine {
             let _ = self.disk.sync();
         }
 
+        if self.telemetry.is_turbo() {
+            let from_cyl = self.physics.current_cylinder;
+            let chs = self.physics.geometry.lba_to_chs(lba);
+            self.physics.current_cylinder = chs.cylinder;
+            self.physics.current_head = chs.head;
+            self.telemetry.record_io(
+                true,
+                false,
+                from_cyl,
+                chs.cylinder,
+                self.physics.geometry.total_cylinders,
+                chs.zone,
+                chs.head,
+                0.0,
+                0.0,
+                expected_bytes as u64,
+            );
+            self.stats.writes += 1;
+            self.stats.bytes_written += expected_bytes as u64;
+            let timing = IoTiming {
+                target_zone: chs.zone,
+                target_cylinder: chs.cylinder,
+                ..IoTiming::default()
+            };
+            return ScsiResponse::good(Vec::new(), Duration::ZERO, Some(timing));
+        }
+
         let mut events: Vec<MechanicalEvent> = Vec::new();
         let timing = if cache_hit {
             self.stats.cache_hits += 1;
@@ -693,6 +761,30 @@ impl DriveEngine {
         }
         if lba.saturating_add(count) > self.disk.total_sectors() {
             return self.record_sense(0x05, 0x21, 0x00);
+        }
+        if self.telemetry.is_turbo() {
+            let from_cyl = self.physics.current_cylinder;
+            let chs = self.physics.geometry.lba_to_chs(lba);
+            self.physics.current_cylinder = chs.cylinder;
+            self.physics.current_head = chs.head;
+            self.telemetry.record_io(
+                false,
+                false,
+                from_cyl,
+                chs.cylinder,
+                self.physics.geometry.total_cylinders,
+                chs.zone,
+                chs.head,
+                0.0,
+                0.0,
+                count * SECTOR_SIZE as u64,
+            );
+            let timing = IoTiming {
+                target_zone: chs.zone,
+                target_cylinder: chs.cylinder,
+                ..IoTiming::default()
+            };
+            return ScsiResponse::good(Vec::new(), Duration::ZERO, Some(timing));
         }
         let from_cyl = self.physics.current_cylinder;
         let mut events = Vec::new();

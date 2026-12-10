@@ -1163,6 +1163,7 @@ fn test_telemetry_snapshot_json_roundtrip() {
         last_io_radial: 0.57939,
         last_io_is_write: true,
         last_io_age_ms: 14.2,
+        turbo: true,
     };
 
     let json = original.to_json();
@@ -1190,6 +1191,7 @@ fn test_telemetry_snapshot_json_roundtrip() {
     assert_eq!(parsed.read_pulse, 420);
     assert_eq!(parsed.write_pulse, 135);
     assert!(parsed.last_io_is_write);
+    assert!(parsed.turbo);
 }
 
 #[test]
@@ -1310,4 +1312,109 @@ fn test_actuator_head_kinematics_stays_on_track_radius() {
             "head distance to pivot ({dist_to_pivot}) should match arm_len ({arm_len})"
         );
     }
+}
+
+#[test]
+fn test_turbo_mode_bypasses_mechanical_delays_and_toggles_via_control() {
+    let path = temp_path("turbo_ctrl.img");
+    let total_sectors = 131_072; // 64 MiB test disk
+    let disk = SparseDisk::open_or_create(&path, total_sectors).unwrap();
+    let preset = find_preset("wd-caviar").unwrap();
+    let mut physics = DrivePhysics::new(preset.clone(), total_sectors, None);
+    physics.set_simulated_clock(0.0);
+    let mut engine_inner = DriveEngine::new(
+        disk,
+        physics,
+        0, // no cache so every I/O exercises mechanical vs turbo path
+        AudioHandle::disabled(),
+        true, // simulate_delay enabled
+    );
+    engine_inner.spin_up_now();
+    engine_inner.physics.advance_simulated_clock(10.0);
+    engine_inner.physics.update_spindle();
+
+    let engine = Arc::new(Mutex::new(engine_inner));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let ctrl = ControlServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&engine),
+        None,
+        Arc::clone(&shutdown),
+    )
+    .unwrap();
+    let addr = ctrl.local_addr();
+
+    // Helper to build a READ(10) CDB.
+    let read_cdb = |lba: u32, blocks: u16| -> [u8; 10] {
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x28;
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        cdb[7..9].copy_from_slice(&blocks.to_be_bytes());
+        cdb
+    };
+
+    // Baseline: turbo off -> full-stroke seek to inner zone incurs authentic > 15 ms delay.
+    let snap0 = fetch_telemetry(addr).expect("initial telemetry");
+    assert!(!snap0.turbo);
+    let st0 = send_control_command(addr, "STATUS").expect("initial STATUS");
+    assert!(st0.contains("turbo: off"), "expected turbo: off in {st0}");
+
+    {
+        let mut eng = engine.lock().unwrap();
+        let resp = eng.execute_cdb(0, &read_cdb((total_sectors - 32) as u32, 16), &[]);
+        assert_eq!(resp.status, 0);
+        assert!(
+            resp.delay >= Duration::from_millis(15),
+            "expected vintage seek delay >= 15 ms, got {:?}",
+            resp.delay
+        );
+    }
+
+    // Enable turbo via control socket: lock-free, preserves wd-caviar preset, bypasses all delays.
+    let on_reply = send_control_command(addr, "TURBO ON").expect("TURBO ON");
+    assert!(on_reply.starts_with("OK turbo=on"), "unexpected reply: {on_reply}");
+    let snap1 = fetch_telemetry(addr).expect("telemetry with turbo on");
+    assert!(snap1.turbo);
+    assert_eq!(snap1.preset_id, "wd-caviar");
+    let st1 = send_control_command(addr, "STATUS").expect("STATUS with turbo on");
+    assert!(st1.contains("turbo: on"), "expected turbo: on in {st1}");
+
+    {
+        let mut eng = engine.lock().unwrap();
+        // Full-stroke read back to outer zone (LBA 0) must have ZERO delay in turbo mode.
+        let r_resp = eng.execute_cdb(0, &read_cdb(0, 16), &[]);
+        assert_eq!(r_resp.status, 0);
+        assert_eq!(r_resp.delay, Duration::ZERO);
+
+        // Full-stroke write to inner zone must also have ZERO delay in turbo mode.
+        let mut w_cdb = [0u8; 10];
+        w_cdb[0] = 0x2A;
+        w_cdb[2..6].copy_from_slice(&((total_sectors - 32) as u32).to_be_bytes());
+        w_cdb[7..9].copy_from_slice(&16u16.to_be_bytes());
+        let data = vec![0x3Cu8; 16 * SECTOR_SIZE];
+        let w_resp = eng.execute_cdb(0, &w_cdb, &data);
+        assert_eq!(w_resp.status, 0);
+        assert_eq!(w_resp.delay, Duration::ZERO);
+    }
+
+    // Toggle turbo back off via TURBO TOGGLE: authentic mechanical delays resume immediately.
+    let off_reply = send_control_command(addr, "TURBO TOGGLE").expect("TURBO TOGGLE");
+    assert!(off_reply.starts_with("OK turbo=off"), "unexpected reply: {off_reply}");
+    let snap2 = fetch_telemetry(addr).expect("telemetry with turbo off");
+    assert!(!snap2.turbo);
+
+    {
+        let mut eng = engine.lock().unwrap();
+        let resp = eng.execute_cdb(0, &read_cdb(0, 16), &[]);
+        assert_eq!(resp.status, 0);
+        assert!(
+            resp.delay >= Duration::from_millis(15),
+            "expected vintage seek delay >= 15 ms after turbo off, got {:?}",
+            resp.delay
+        );
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    ctrl.join();
+    let _ = std::fs::remove_file(&path);
 }

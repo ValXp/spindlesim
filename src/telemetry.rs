@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
 use crate::presets::{DrivePreset, PRESETS};
@@ -101,6 +101,7 @@ pub struct TelemetrySnapshot {
     pub last_io_radial: f64,
     pub last_io_is_write: bool,
     pub last_io_age_ms: f64,
+    pub turbo: bool,
 }
 
 impl TelemetrySnapshot {
@@ -116,7 +117,8 @@ impl TelemetrySnapshot {
                 "\"iops\":{:.2},\"throughput_mb_s\":{:.3},\"last_seek_ms\":{:.3},",
                 "\"reads\":{},\"writes\":{},\"cache_hits\":{},",
                 "\"read_pulse\":{},\"write_pulse\":{},",
-                "\"last_io_radial\":{:.5},\"last_io_is_write\":{},\"last_io_age_ms\":{:.1}}}"
+                "\"last_io_radial\":{:.5},\"last_io_is_write\":{},\"last_io_age_ms\":{:.1},",
+                "\"turbo\":{}}}"
             ),
             escape_json_str(&self.preset_id),
             escape_json_str(&self.display_name),
@@ -144,6 +146,7 @@ impl TelemetrySnapshot {
             self.last_io_radial,
             self.last_io_is_write,
             self.last_io_age_ms,
+            self.turbo,
         )
     }
 
@@ -181,6 +184,7 @@ impl TelemetrySnapshot {
         let mut last_io_radial = 0.0f64;
         let mut last_io_is_write = false;
         let mut last_io_age_ms = 10_000.0f64;
+        let mut turbo = false;
 
         let mut seen_preset = false;
         for (key, raw_val) in split_json_fields(inner)? {
@@ -284,6 +288,13 @@ impl TelemetrySnapshot {
                         .parse()
                         .map_err(|e| format!("bad last_io_age_ms: {e}"))?
                 }
+                "turbo" => {
+                    turbo = match raw_val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("bad turbo: {raw_val}")),
+                    }
+                }
                 _ => {}
             }
         }
@@ -319,6 +330,7 @@ impl TelemetrySnapshot {
             last_io_radial: last_io_radial.clamp(0.0, 1.0),
             last_io_is_write,
             last_io_age_ms: last_io_age_ms.max(0.0),
+            turbo,
         })
     }
 }
@@ -378,6 +390,7 @@ pub struct TelemetryHub {
     last_io_radial: AtomicU64,
     last_io_is_write: AtomicU8,
     last_io_us: AtomicU64,
+    turbo: AtomicBool,
     rate_buckets: [AtomicRateBucket; RATE_BUCKETS],
 }
 
@@ -421,8 +434,23 @@ impl TelemetryHub {
             last_io_radial: AtomicU64::new(0.0f64.to_bits()),
             last_io_is_write: AtomicU8::new(0),
             last_io_us: AtomicU64::new(0),
+            turbo: AtomicBool::new(false),
             rate_buckets: std::array::from_fn(|_| AtomicRateBucket::new()),
         }
+    }
+
+    pub fn is_turbo(&self) -> bool {
+        self.turbo.load(Ordering::Relaxed)
+    }
+
+    pub fn set_turbo(&self, enabled: bool) -> bool {
+        self.turbo.store(enabled, Ordering::Relaxed);
+        enabled
+    }
+
+    pub fn toggle_turbo(&self) -> bool {
+        let prev = self.turbo.fetch_xor(true, Ordering::Relaxed);
+        !prev
     }
 
     fn now_us(&self) -> u64 {
@@ -751,6 +779,7 @@ impl TelemetryHub {
             last_io_radial: f64::from_bits(self.last_io_radial.load(Ordering::Relaxed)),
             last_io_is_write: self.last_io_is_write.load(Ordering::Relaxed) != 0,
             last_io_age_ms,
+            turbo: self.turbo.load(Ordering::Relaxed),
         }
     }
 }
