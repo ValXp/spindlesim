@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
 
-use crate::physics::MechanicalEvent;
+use crate::physics::{ramp_rpm, MechanicalEvent};
 use crate::presets::AcousticProfile;
 
 /// Fast deterministic xorshift32 PRNG for audio-thread noise and subtle per-seek variation.
@@ -114,10 +114,10 @@ impl DcBlocker {
 ///
 /// Models rigid 4-screw structure-borne coupling from the die-cast HDD baseplate
 /// into the steel drive bay and tower panels:
-/// - ~185 Hz: ATX steel side-panel / frame drumming mode
-/// - ~345 Hz: 3.5" stamped-steel drive-cage flex mode
-/// - ~565 Hz: drive-bay bracket / screw-mount structural mode
-/// - ~1340 Hz: subtle sheet-metal cage ring excited by hard seek recoil & head-park
+/// - ~198 Hz: ATX steel side-panel / frame drumming mode
+/// - ~360 Hz: 3.5" stamped-steel drive-cage flex mode
+/// - ~628 Hz: drive-bay bracket / screw-mount structural mode
+/// - ~1324 Hz: subtle sheet-metal cage ring excited by hard seek recoil & head-park
 struct ChassisResonatorBank {
     panel_mode: TptSvf,
     cage_mode: TptSvf,
@@ -139,16 +139,16 @@ impl ChassisResonatorBank {
     fn process(&mut self, body_excitation: f32, ring_excitation: f32, sample_rate: f32) -> f32 {
         let m_panel = self
             .panel_mode
-            .process_bandpass(body_excitation, 185.0, 4.6, sample_rate);
+            .process_bandpass(body_excitation, 198.0, 4.6, sample_rate);
         let m_cage = self
             .cage_mode
-            .process_bandpass(body_excitation, 345.0, 5.4, sample_rate);
+            .process_bandpass(body_excitation, 360.0, 5.4, sample_rate);
         let m_mount = self
             .mount_mode
-            .process_bandpass(body_excitation, 565.0, 6.2, sample_rate);
+            .process_bandpass(body_excitation, 628.0, 6.2, sample_rate);
         let m_ring = self
             .ring_mode
-            .process_bandpass(ring_excitation, 1340.0, 7.5, sample_rate);
+            .process_bandpass(ring_excitation, 1324.0, 7.5, sample_rate);
         0.44 * m_panel + 0.38 * m_cage + 0.28 * m_mount + 0.26 * m_ring
     }
 }
@@ -211,6 +211,7 @@ impl TransientVoice {
 /// stamped-steel drive-cage and ATX PC chassis modal filter bank.
 pub struct HddSynth {
     sample_rate: f32,
+    noise_density_scale: f32,
     profile: AcousticProfile,
     /// Smoothed continuous timbre parameters so live preset switches are click-free.
     cur_whine_gain: f32,
@@ -227,6 +228,13 @@ pub struct HddSynth {
     phase_whine2: f32,
     rumble_svf: TptSvf,
     roughness_svf: TptSvf,
+    bearing_svf: TptSvf,
+    air_svf: TptSvf,
+    cur_bearing_gain: f32,
+    cur_shaft_gain: f32,
+    cur_air_gain: f32,
+    cur_bearing_hz: f32,
+    unpark_slot: Option<usize>,
     chassis: ChassisResonatorBank,
     enclosure_lpf: TptSvf,
     dc_blocker: DcBlocker,
@@ -245,6 +253,7 @@ impl HddSynth {
         let sr = sample_rate.max(8000.0);
         Self {
             sample_rate: sr,
+            noise_density_scale: (sr / 48_000.0).sqrt(),
             profile,
             cur_whine_gain: profile.whine_gain,
             cur_whine_harmonic: profile.whine_harmonic,
@@ -260,6 +269,13 @@ impl HddSynth {
             phase_whine2: 0.0,
             rumble_svf: TptSvf::new(),
             roughness_svf: TptSvf::new(),
+            bearing_svf: TptSvf::new(),
+            air_svf: TptSvf::new(),
+            cur_bearing_gain: profile.bearing_gain,
+            cur_shaft_gain: profile.shaft_gain,
+            cur_air_gain: profile.air_gain,
+            cur_bearing_hz: profile.bearing_hz,
+            unpark_slot: None,
             chassis: ChassisResonatorBank::new(),
             enclosure_lpf: TptSvf::new(),
             dc_blocker: DcBlocker::new(sr),
@@ -283,13 +299,7 @@ impl HddSynth {
                 duration,
             } => {
                 let u = (elapsed / duration.max(0.01)).clamp(0.0, 1.0);
-                // Smooth asymptotic spin curve (fast initial torque, gentle approach to target RPM).
-                let shaped = if target_rpm >= start_rpm {
-                    1.0 - (1.0 - u).powf(2.2)
-                } else {
-                    u.powf(1.4)
-                };
-                start_rpm + (target_rpm - start_rpm) * shaped
+                ramp_rpm(start_rpm, target_rpm, u)
             }
         }
     }
@@ -324,6 +334,7 @@ impl HddSynth {
                     phase_body: 0.0,
                     phase_click: 0.0,
                 });
+                let unpark_slot = self.next_voice;
                 let unpark_delay = (self.sample_rate * (duration_secs as f32 * 0.85)) as u32;
                 self.spawn_voice(TransientVoice {
                     active: true,
@@ -341,12 +352,18 @@ impl HddSynth {
                     phase_body: 0.0,
                     phase_click: 0.0,
                 });
+                self.unpark_slot = Some(unpark_slot);
             }
             MechanicalEvent::SpinDown {
-                from_rpm,
+                from_rpm: _,
                 duration_secs,
             } => {
-                let cur = self.current_rpm().max(from_rpm as f32 * 0.2);
+                if let Some(slot) = self.unpark_slot.take() {
+                    if self.voices[slot].delay_samples > 0 {
+                        self.voices[slot].active = false;
+                    }
+                }
+                let cur = self.current_rpm();
                 self.spindle = SpindleRamp::Ramping {
                     start_rpm: cur,
                     target_rpm: 0.0,
@@ -368,9 +385,9 @@ impl HddSynth {
                 // Short seeks produce crisp light ticks; long seeks produce heavy recoil
                 // impulses that drive the stamped-steel drive cage and chassis modes.
                 let dist_root = dist.sqrt();
-                let body_scale = 1.15 - 0.46 * dist_root;
-                let click_scale = 1.10 - 0.24 * dist_root;
-                let base_amp = (0.24 + 0.60 * vel) * self.profile.seek_gain;
+                let body_scale = 1.01 - 0.06 * dist_root;
+                let click_scale = 1.02 - 0.04 * dist_root;
+                let base_amp = (0.34 + 0.49 * vel) * self.profile.seek_gain;
                 let cage_drive = 0.50 + 0.65 * dist_root;
                 let ring_drive = 0.12 + 0.58 * vel * (0.4 + 0.6 * dist_root);
 
@@ -385,7 +402,7 @@ impl HddSynth {
                     body_hz: self.profile.seek_body_hz * body_scale * jitter,
                     click_hz: self.profile.seek_click_hz * click_scale * jitter,
                     body_decay: (190.0 - 95.0 * dist_root) * damp,
-                    click_decay: (780.0 - 260.0 * dist_root) * damp,
+                    click_decay: (410.0 - 120.0 * dist_root) * damp,
                     noise_mix: 0.28 + 0.24 * vel,
                     cage_drive,
                     ring_drive,
@@ -402,11 +419,11 @@ impl HddSynth {
                         delay_samples: (brake_delay_secs * self.sample_rate) as u32,
                         age_samples: 0,
                         total_samples: brake_dur as u32,
-                        amp: base_amp * (0.70 + 0.26 * dist_root),
-                        body_hz: self.profile.seek_body_hz * (body_scale * 0.82) * jitter,
-                        click_hz: self.profile.seek_click_hz * (click_scale * 0.88) * jitter,
+                        amp: -base_amp * (0.70 + 0.26 * dist_root),
+                        body_hz: self.profile.seek_body_hz * body_scale * jitter,
+                        click_hz: self.profile.seek_click_hz * click_scale * jitter,
                         body_decay: (155.0 - 70.0 * dist_root) * damp,
-                        click_decay: (620.0 - 200.0 * dist_root) * damp,
+                        click_decay: (440.0 - 150.0 * dist_root) * damp,
                         noise_mix: 0.25 + 0.20 * vel,
                         cage_drive: cage_drive * 1.12,
                         ring_drive: ring_drive * 1.18,
@@ -422,9 +439,9 @@ impl HddSynth {
                     delay_samples: 0,
                     age_samples: 0,
                     total_samples: (self.sample_rate * 0.055) as u32,
-                    amp: 0.80 * self.profile.seek_gain,
-                    body_hz: 235.0,
-                    click_hz: 1400.0,
+                    amp: 0.38 * self.profile.seek_gain,
+                    body_hz: 460.0,
+                    click_hz: 940.0,
                     body_decay: 65.0,
                     click_decay: 290.0,
                     noise_mix: 0.38,
@@ -437,13 +454,13 @@ impl HddSynth {
                     active: true,
                     delay_samples: (self.sample_rate * 0.018) as u32,
                     age_samples: 0,
-                    total_samples: (self.sample_rate * 0.032) as u32,
-                    amp: 0.54 * self.profile.seek_gain,
-                    body_hz: 580.0,
-                    click_hz: 2150.0,
+                    total_samples: (self.sample_rate * 0.065) as u32,
+                    amp: 1.18 * self.profile.seek_gain,
+                    body_hz: 930.0,
+                    click_hz: 1846.0,
                     body_decay: 130.0,
-                    click_decay: 520.0,
-                    noise_mix: 0.28,
+                    click_decay: 70.0,
+                    noise_mix: 0.55,
                     cage_drive: 0.85,
                     ring_drive: 0.80,
                     phase_body: 0.0,
@@ -478,6 +495,9 @@ impl HddSynth {
     }
 
     fn spawn_voice(&mut self, voice: TransientVoice) {
+        if self.unpark_slot == Some(self.next_voice) {
+            self.unpark_slot = None;
+        }
         self.voices[self.next_voice] = voice;
         self.next_voice = (self.next_voice + 1) % self.voices.len();
     }
@@ -502,12 +522,7 @@ impl HddSynth {
                     final_rpm
                 } else {
                     let u = (*elapsed / *duration).clamp(0.0, 1.0);
-                    let shaped = if *target_rpm >= *start_rpm {
-                        1.0 - (1.0 - u).powf(2.2)
-                    } else {
-                        u.powf(1.4)
-                    };
-                    *start_rpm + (*target_rpm - *start_rpm) * shaped
+                    ramp_rpm(*start_rpm, *target_rpm, u)
                 }
             }
         };
@@ -515,7 +530,7 @@ impl HddSynth {
         let mut direct_mix = 0.0f32;
         let mut chassis_body_exc = 0.0f32;
         let mut chassis_ring_exc = 0.0f32;
-        let white = self.rng.next_bipolar();
+        let white = self.rng.next_bipolar() * self.noise_density_scale;
 
         // Smoothly slew continuous timbre parameters (~40 ms time constant)
         // so live preset switches crossfade without clicks or pops.
@@ -531,13 +546,16 @@ impl HddSynth {
         self.cur_cage_ring_gain +=
             (self.profile.cage_ring_gain - self.cur_cage_ring_gain) * smooth_alpha;
 
-        // 1. Structure-borne continuous spindle motor + pre-FDB ball-bearing excitation.
-        //    No synthetic broadband high-frequency airflow hiss: energy stays in the motor
-        //    harmonics, tonal ball-bearing whine, and low-frequency bearing-roughness rumble.
+        self.cur_shaft_gain += (self.profile.shaft_gain - self.cur_shaft_gain) * smooth_alpha;
+        self.cur_air_gain += (self.profile.air_gain - self.cur_air_gain) * smooth_alpha;
+        self.cur_bearing_hz += (self.profile.bearing_hz - self.cur_bearing_hz) * smooth_alpha;
+        self.cur_bearing_gain += (self.profile.bearing_gain - self.cur_bearing_gain) * smooth_alpha;
+        // Rotating imbalance follows shaft phase. Broadband bearing excitation
+        // rings the housing at a stationary pitch, also while RPM is changing.
         if rpm > 5.0 {
             let f0 = rpm / 60.0;
             let rpm_norm = (rpm / 7200.0).clamp(0.0, 1.5);
-            let spin_env = (rpm / 900.0).clamp(0.0, 1.0);
+            let spin_env = rpm_norm.powf(1.25);
 
             self.phase_fund = (self.phase_fund + TAU * f0 * dt) % TAU;
             self.phase_whine1 =
@@ -546,15 +564,17 @@ impl HddSynth {
                 (self.phase_whine2 + TAU * f0 * self.cur_whine_harmonic_2 * dt) % TAU;
 
             // 3-phase brushless spindle motor harmonics (1x, 2x, 3x, 4x fundamental).
-            let motor = 0.46 * self.phase_fund.sin()
-                + 0.30 * (2.0 * self.phase_fund).sin()
-                + 0.14 * (3.0 * self.phase_fund).sin()
-                + 0.10 * (4.0 * self.phase_fund).sin();
-
-            // Pre-FDB steel ball-bearing whine with subtle 1x rotational eccentricity AM.
-            let am = 0.88 + 0.12 * self.phase_fund.sin();
-            let whine =
-                (0.68 * self.phase_whine1.sin() + 0.32 * self.phase_whine2.sin()) * am;
+            let motor = self.cur_shaft_gain * (self.phase_fund.sin()
+                + 0.045 * (2.0 * self.phase_fund).sin()
+                + 0.020 * (3.0 * self.phase_fund).sin());
+            let am = 0.92 + 0.08 * self.phase_fund.sin();
+            let whine = (self.phase_whine1.sin() + 0.55 * self.phase_whine2.sin()) * am;
+            let bearing = self.bearing_svf.process_bandpass(
+                white, self.cur_bearing_hz, 6.0, self.sample_rate,
+            );
+            let air = self.air_svf.process_bandpass(
+                white, 4900.0, 0.75, self.sample_rate,
+            );
 
             // Low-frequency bearing-roughness mechanical rumble (strictly below ~420 Hz).
             let rumble_freq = (85.0 + 115.0 * rpm_norm).clamp(70.0, 260.0);
@@ -573,8 +593,10 @@ impl HddSynth {
 
             // Direct sealed-drive radiation (motor fundamental + tonal bearing whine + subtle rumble).
             let spindle_direct = spin_env
-                * (motor * 0.075 * res_bump
-                    + whine * self.cur_whine_gain * 0.26
+                * (motor * 0.14 * res_bump
+                    + whine * self.cur_whine_gain
+                    + bearing * self.cur_bearing_gain * am
+                    + air * self.cur_air_gain * rpm_norm
                     + rumble * self.cur_rumble_gain * 0.16 * res_bump);
             direct_mix += spindle_direct * self.spindle_volume;
 
@@ -610,18 +632,22 @@ impl HddSynth {
             v.phase_body = (v.phase_body + TAU * inst_body_hz * dt) % TAU;
             v.phase_click = (v.phase_click + TAU * v.click_hz * dt) % TAU;
 
-            let body_tone = v.phase_body.sin() * env_body;
-            let click_tone = v.phase_click.sin() * env_click;
+            // The short force rise avoids a digital step. The impact excites a
+            // second housing mode as well as the dominant measured click band.
+            let rise = 1.0 - (-t * (v.click_decay * 12.0).min(4800.0)).exp();
+            let force = v.amp * ((v.total_samples - v.age_samples) as f32 * dt / 0.002).min(1.0);
+            let body_tone = v.phase_body.sin() * env_body * rise;
+            let click_tone = (v.phase_click.sin() + 0.30 * (TAU * v.click_hz * 1.49 * t).sin()) * env_click * rise;
             let impact_noise = self.rng.next_bipolar() * env_attack * v.noise_mix;
 
             // Direct damped mechanical transient (no raw unfiltered white noise in output).
-            direct_mix += v.amp * (0.34 * body_tone + 0.40 * click_tone);
+            direct_mix += force * (0.14 * body_tone + 0.56 * click_tone + 0.52 * impact_noise * rise);
 
             // Structure-borne recoil excitation into the stamped-steel drive cage & chassis modes.
             chassis_body_exc +=
-                v.amp * (0.68 * body_tone + 0.36 * impact_noise) * v.cage_drive * self.cur_chassis_coupling;
+                force * (0.68 * body_tone + 0.36 * impact_noise) * v.cage_drive * self.cur_chassis_coupling;
             chassis_ring_exc +=
-                v.amp * (0.52 * click_tone + 0.42 * impact_noise) * v.ring_drive * self.cur_cage_ring_gain;
+                force * (0.52 * click_tone + 0.42 * impact_noise) * v.ring_drive * self.cur_cage_ring_gain;
 
             v.age_samples += 1;
         }
@@ -633,7 +659,7 @@ impl HddSynth {
             .process(chassis_body_exc, chassis_ring_exc, self.sample_rate);
         let direct_filtered = self
             .enclosure_lpf
-            .process_lowpass(direct_mix, 3400.0, 0.707, self.sample_rate);
+            .process_lowpass(direct_mix, 6100.0, 0.707, self.sample_rate);
         let combined = self.dc_blocker.process(direct_filtered + chassis_out);
 
         // Master gain + gentle tanh soft-limiter so rapid seeks never digitally clip.
@@ -771,6 +797,7 @@ impl LiveAudio {
                     let thread_handle = std::thread::spawn(move || {
                         let mut synth = HddSynth::new(44_100.0, profile, master_volume, spindle_volume);
                         let chunk = 441usize; // 10 ms chunks
+                        let mut deadline = std::time::Instant::now();
                         while !stop_bg.load(Ordering::Relaxed) {
                             drain_events(&rx, &mut synth);
                             if let Ok(mut guard) = rec_bg.lock() {
@@ -779,7 +806,8 @@ impl LiveAudio {
                                     let _ = guard.write_sample(s);
                                 }
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            deadline += std::time::Duration::from_millis(10);
+                            std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
                         }
                     });
                     return Self {

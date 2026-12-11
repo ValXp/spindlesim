@@ -281,7 +281,7 @@ impl SpindleVizApp {
             self.visual_angle_rad = (self.visual_angle_rad + visual_rps * TAU * dt).rem_euclid(TAU);
 
             // Smoothly track actuator radial position (parked -> 1.08 inner landing zone).
-            let desired_radial = if s.op_state == OpState::Parked {
+            let desired_radial = if matches!(s.op_state, OpState::Parked | OpState::SpinDown) {
                 1.08
             } else {
                 s.radial_pos as f32

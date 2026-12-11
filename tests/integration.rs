@@ -103,9 +103,14 @@ fn test_seek_curve_and_rotational_physics() {
 
     // Spin-down emits HeadPark and SpinDown.
     events.clear();
+    phys.current_cylinder = 10;
     phys.spin_down(&mut events);
+    assert_eq!(phys.current_cylinder, phys.geometry.total_cylinders - 1);
     assert!(events.iter().any(|e| matches!(e, MechanicalEvent::HeadPark)));
-    assert!(events.iter().any(|e| matches!(e, MechanicalEvent::SpinDown { .. })));
+    assert!(matches!(events.as_slice(), [MechanicalEvent::HeadPark, MechanicalEvent::SpinDown { .. }]));
+    events.clear();
+    phys.spin_down(&mut events);
+    assert!(events.is_empty(), "a repeated stop must not re-trigger the latch");
 }
 
 #[test]
@@ -140,7 +145,7 @@ fn test_sparse_30gb_disk_creation_and_io() {
 #[test]
 fn test_audio_synthesis_distinct_waveforms_and_wav_render() {
     let wav_path = temp_path("demo.wav");
-    let preset = find_preset("ibm-deskstar-75gxp").unwrap();
+    let preset = find_preset("maxtor-diamondmax").unwrap();
     let summary = render_demo_wav(&wav_path, preset.acoustic, preset.rpm, 0.9, 0.7).unwrap();
 
     // Verify WAV file exists, has valid RIFF/WAVE header, and non-trivial PCM payload.
@@ -1041,97 +1046,55 @@ fn band_rms_energy(samples: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -> f
 }
 
 #[test]
-fn test_structure_borne_spectral_balance_and_no_hiss_all_presets() {
-    let sr = 44_100.0f32;
-    let mut idle_low_mid_by_preset = Vec::new();
-    let mut seek_high_ratio_by_preset = Vec::new();
-
-    for preset in PRESETS {
+fn test_idle_spectrum_matches_recorded_drive_families() {
+    // Relative band powers in dB from the idle reference excerpts listed in
+    // docs/acoustics.md. The WD 5400 preset uses the Toshiba 5400 RPM reference.
+    let measured = [
+        [-0.3, -35.0, -17.4, -22.4, -16.4, -18.0],
+        [-0.2, -17.2, -20.3, -20.2, -22.0, -31.3],
+        [-7.6, -25.8, -1.5, -13.6, -14.3, -15.1],
+        [-0.4, -20.2, -15.1, -14.8, -19.6, -35.7],
+    ];
+    let edges = [60.0, 250.0, 700.0, 1600.0, 3200.0, 6000.0, 10000.0];
+    for (preset, target_db) in PRESETS.iter().zip(measured) {
+        let sr = 48_000.0;
         let mut synth = HddSynth::new(sr, preset.acoustic, 0.85, 0.70);
-        synth.apply_event(MechanicalEvent::SpinUp {
-            target_rpm: preset.rpm,
-            duration_secs: 0.25,
-        });
-
-        // Spin up and settle into steady idle.
-        for _ in 0..22_050 {
-            let s = synth.next_sample();
-            assert!(s.is_finite() && s.abs() < 1.0, "non-finite or clipped sample on {}", preset.id);
+        synth.apply_event(MechanicalEvent::SpinUp { target_rpm: preset.rpm, duration_secs: 0.25 });
+        for _ in 0..24_000 {
+            synth.next_sample();
         }
-
-        // Capture steady-state idle window (2048 samples ~46 ms, bin width ~21.5 Hz).
-        let mut idle_buf = Vec::with_capacity(2048);
-        for _ in 0..2048 {
-            let s = synth.next_sample();
-            assert!(s.is_finite() && s.abs() < 1.0);
-            idle_buf.push(s);
+        let mut power = [0.0; 6];
+        for _ in 0..4 {
+            let samples: Vec<_> = (0..2048).map(|_| synth.next_sample()).collect();
+            assert!(samples.iter().all(|s| s.is_finite() && s.abs() < 1.0));
+            for (i, band) in edges.windows(2).enumerate() {
+                power[i] += band_rms_energy(&samples, sr, band[0], band[1]).powi(2);
+            }
         }
-
-        let idle_chassis = band_rms_energy(&idle_buf, sr, 80.0, 700.0);
-        let idle_hiss = band_rms_energy(&idle_buf, sr, 2200.0, 8000.0);
-        assert!(
-            idle_chassis > 0.005,
-            "{}: expected audible structure-borne chassis/spindle hum, got {idle_chassis}",
-            preset.id
-        );
-        assert!(
-            idle_hiss < idle_chassis * 0.08,
-            "{}: high-frequency hiss ({idle_hiss}) should be >22 dB below chassis/spindle band ({idle_chassis})",
-            preset.id
-        );
-        idle_low_mid_by_preset.push((preset.id, idle_chassis));
-
-        // Fire a heavy seek and capture 2048 samples (~46 ms) covering accel + braking + chassis ring.
-        synth.apply_event(MechanicalEvent::Seek {
-            distance_cylinders: 10_000,
-            distance_fraction: 0.80,
-            duration_ms: 15.0,
-            velocity_norm: 0.92,
-        });
-        let mut seek_buf = Vec::with_capacity(2048);
-        for _ in 0..2048 {
-            let s = synth.next_sample();
-            assert!(s.is_finite() && s.abs() < 1.0);
-            seek_buf.push(s);
-        }
-
-        let seek_chassis = band_rms_energy(&seek_buf, sr, 150.0, 650.0);
-        let seek_click = band_rms_energy(&seek_buf, sr, 1000.0, 3400.0);
-        let seek_ultra_hi = band_rms_energy(&seek_buf, sr, 5000.0, 12000.0);
-        assert!(
-            seek_chassis > idle_chassis * 1.4,
-            "{}: heavy seek should strongly excite 150-650 Hz chassis resonance ({seek_chassis} vs idle {idle_chassis})",
-            preset.id
-        );
-        assert!(
-            seek_click > idle_hiss * 4.0,
-            "{}: seek click/cage ring ({seek_click}) should stand out cleanly",
-            preset.id
-        );
-        assert!(
-            seek_ultra_hi < seek_chassis * 0.12,
-            "{}: ultra-high-frequency fizz ({seek_ultra_hi}) should stay suppressed below chassis body ({seek_chassis})",
-            preset.id
-        );
-        seek_high_ratio_by_preset.push((preset.id, seek_click / seek_chassis));
+        let sum: f32 = power.iter().sum();
+        let distance = (0.5 * power.iter().zip(target_db).map(|(actual, db)| {
+            ((actual / sum).sqrt() - 10_f32.powf(db / 20.0)).powi(2)
+        }).sum::<f32>()).sqrt();
+        assert!(distance < 0.18, "{} idle band distance {distance}", preset.id);
     }
+}
 
-    // Verify distinct acoustic character across presets: IBM Deskstar 75GXP should be
-    // crisper/brighter relative to chassis body than the heavier Maxtor DiamondMax.
-    let ibm_ratio = seek_high_ratio_by_preset
-        .iter()
-        .find(|(id, _)| *id == "ibm-deskstar-75gxp")
-        .unwrap()
-        .1;
-    let maxtor_ratio = seek_high_ratio_by_preset
-        .iter()
-        .find(|(id, _)| *id == "maxtor-diamondmax")
-        .unwrap()
-        .1;
-    assert!(
-        ibm_ratio > maxtor_ratio * 1.15,
-        "expected IBM Deskstar ({ibm_ratio:.3}) to have crisper click-to-body ratio than Maxtor ({maxtor_ratio:.3})"
-    );
+#[test]
+fn test_interrupted_startup_cancels_delayed_unpark() {
+    let sr = 48_000;
+    let mut synth = HddSynth::new(sr as f32, PRESETS[0].acoustic, 1.0, 1.0);
+    synth.apply_event(MechanicalEvent::SpinUp { target_rpm: 7200.0, duration_secs: 1.0 });
+    for _ in 0..sr / 10 {
+        synth.next_sample();
+    }
+    synth.apply_event(MechanicalEvent::HeadPark);
+    synth.apply_event(MechanicalEvent::SpinDown { from_rpm: 7200.0, duration_secs: 0.2 });
+    for _ in 0..sr / 2 {
+        synth.next_sample();
+    }
+    for _ in 0..sr / 2 {
+        assert!(synth.next_sample().abs() < 1e-5);
+    }
 }
 
 #[test]

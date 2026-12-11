@@ -371,16 +371,22 @@ fn main() -> ExitCode {
     }
 
     // Clean shutdown: spin down spindle, park heads, sync disk, flush WAV.
+    let mut coast_remaining = 0.0;
     if let Ok(mut eng) = engine.lock() {
         eng.spin_down_now();
+        if let spindlesim::physics::SpindleState::SpinningDown {
+            started_at_secs, duration_secs,
+        } = eng.physics.spindle_state {
+            coast_remaining = (started_at_secs + duration_secs - eng.physics.now_secs()).max(0.0);
+        }
         let _ = eng.disk.sync();
         println!(
             "\nSpinning down... stats: reads={}, writes={}, cache_hits={}, simulated_io={:.1}ms",
             eng.stats.reads, eng.stats.writes, eng.stats.cache_hits, eng.stats.total_simulated_ms
         );
     }
-    if !cli.no_audio || cli.wav_out.is_some() {
-        std::thread::sleep(std::time::Duration::from_millis(600));
+    if coast_remaining > 0.0 && (!cli.no_audio || cli.wav_out.is_some()) {
+        std::thread::sleep(std::time::Duration::from_secs_f64(coast_remaining + 0.1));
     }
     audio.stop_and_flush();
 

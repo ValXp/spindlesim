@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
+use crate::physics::ramp_rpm;
 use crate::presets::{DrivePreset, PRESETS};
 
 /// High-level mechanical operating state of the drive for live telemetry and visualization.
@@ -494,8 +495,7 @@ impl TelemetryHub {
                     let frac = (now_us.saturating_sub(ramp_start) as f64 / ramp_dur as f64)
                         .clamp(0.0, 1.0);
                     // Smooth ease-out curve for brushless spindle motor torque.
-                    let eased = 1.0 - (1.0 - frac).powi(2);
-                    let cur = from_rpm + (target_rpm - from_rpm) * eased;
+                    let cur = f64::from(ramp_rpm(from_rpm as f32, target_rpm as f32, frac as f32));
                     (cur, 0.5 * (from_rpm + cur))
                 }
             }
@@ -505,8 +505,7 @@ impl TelemetryHub {
                 } else {
                     let frac = (now_us.saturating_sub(ramp_start) as f64 / ramp_dur as f64)
                         .clamp(0.0, 1.0);
-                    let eased = (1.0 - frac).powi(2);
-                    let cur = from_rpm * eased;
+                    let cur = f64::from(ramp_rpm(from_rpm as f32, 0.0, frac as f32));
                     (cur, 0.5 * (from_rpm + cur))
                 }
             }
@@ -539,6 +538,13 @@ impl TelemetryHub {
         self.spindle_from_rpm.store(start_rpm.to_bits(), Ordering::Relaxed);
         self.spindle_ramp_start_us.store(now, Ordering::Relaxed);
         self.spindle_ramp_dur_us.store(dur_us, Ordering::Relaxed);
+        // Retract to the inner landing zone as the latch engages.
+        let previous = self.seek_target_cylinder.load(Ordering::Relaxed);
+        let inner = self.total_cylinders.load(Ordering::Relaxed).saturating_sub(1);
+        self.seek_from_cylinder.store(previous, Ordering::Relaxed);
+        self.seek_target_cylinder.store(inner, Ordering::Relaxed);
+        self.seek_start_us.store(now, Ordering::Relaxed);
+        self.seek_dur_us.store(18_000, Ordering::Relaxed);
         self.spindle_state.store(SPINDLE_SPINNING_DOWN, Ordering::Release);
         self.op_code.store(OpState::SpinDown.to_code(), Ordering::Relaxed);
         self.op_until_us.store(now.saturating_add(dur_us), Ordering::Relaxed);

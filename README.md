@@ -15,7 +15,7 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
   - Calibrated non-linear voice-coil seek curve (square-root acceleration phase for short seeks, linear coast phase for long seeks) matching track-to-track, average, and full-stroke specs.
   - Head-switch time, spindle spin-up/spin-down state machine, and optional toggleable drive buffer cache (2 MiB default, `--cache-mb 0` to disable).
 - **Real-time synthesized HDD audio (`cpal`) + WAV renderer**:
-  - Structure-borne mechanical excitation (3-phase spindle motor harmonics, pre-FDB ball-bearing whine, and low-frequency bearing-roughness rumble—without unrealistic high-frequency airflow hiss) coupled into a 2000s stamped-steel drive-cage and ATX PC chassis modal resonance filter bank (185/345/565 Hz panel and cage modes plus subtle 1340 Hz sheet-metal cage ring on hard seeks).
+  - Recording-calibrated shaft tones, bearing noise and drive-cage resonances. The same synthesizer drives the speakers, live WAV recorder and offline samples. See the [recording measurements and audition commands](docs/acoustics.md).
   - Spindle spin-up/spin-down pitch ramps sweeping naturally through chassis modes, with independent `--spindle-volume` control.
   - Polyphonic voice-coil actuator recoil and braking impulses scaled by seek distance and actuator velocity (rapid crisp ticks during defrag/boot, weighty chassis-resonant clacks on full-stroke seeks).
   - Distinct two-stage head-park ramp clunk and latch snap on spin-down.

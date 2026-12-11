@@ -46,13 +46,11 @@ Because a real IDE drive has a single actuator arm, the iSCSI server holds the `
 
 ## 3. Real-Time Audio Synthesizer
 
-`HddSynth` runs inside the `cpal` audio callback (or offline WAV renderer) and receives `MechanicalEvent` messages over a non-blocking `crossbeam-channel`. Rather than using synthetic broadband high-frequency airflow hiss (which does not realistically escape a sealed 3.5" die-cast drive enclosure), it models structure-borne mechanical excitation coupled through rigid mounting screws into a 2000s stamped-steel PC drive cage and chassis:
+`HddSynth` receives mechanical events over a non-blocking channel. The same generator runs inside the speaker callback and WAV renderers. Shaft tones track RPM through startup and coast. The stationary bearing band and rotating air floor gain energy as the platters accelerate. Both couple into the modeled enclosure, which also rings during a seek.
 
-- **Spindle & pre-FDB ball-bearing excitation**: tracks instantaneous RPM along an asymptotic spin-up/spin-down ramp, synthesizing 3-phase brushless motor harmonics (`1x`, `2x`, `3x`, `4x` fundamental), twin tonal steel ball-bearing whine harmonics with subtle `1x` rotational AM, and band-limited low-frequency bearing-roughness rumble (strictly below ~420 Hz).
-- **Voice-coil actuator recoil & braking impulses**: a 32-voice polyphonic transient engine models each seek as an acceleration recoil impulse at `t = 0` (with subtle initial downward pitch drop for mechanical weight) followed on multi-track seeks by a braking/settle clack at `0.72 * seek_duration_ms`. Impact noise is routed strictly through the chassis modal bank rather than raw into the output. Body frequency, click brightness, decay time, cage drive, and amplitude scale continuously with seek distance and peak actuator velocity, with ±6% deterministic per-seek pitch jitter.
-- **Stamped-steel drive-cage & PC chassis modal filter bank**: a bank of unconditionally stable zero-delay-feedback (TPT) resonant filters couples both continuous spindle vibration and actuator recoil into four structural modes—ATX side-panel/frame drumming (~185 Hz), 3.5" drive-cage flex (~345 Hz), screw-mount bracket resonance (~565 Hz), and a subtle stamped-steel cage ring (~1340 Hz) excited by hard seeks and head-park. During spin-up/down, sweeping motor harmonics naturally excite these modes.
-- **Head-park clunk**: triggered on spin-down (`START STOP UNIT` stop or `Ctrl+C`), combining a heavy chassis-coupled ramp clunk with a crisp latch snap and metallic cage ring.
-- **Output stage**: sealed-enclosure high-frequency rolloff (~3.4 kHz 2-pole lowpass on direct radiation), 22 Hz DC blocker, separate `--spindle-volume` and master `--volume` controls, and `tanh` soft-limiting so rapid seeks never clip.
+A seek excites up to two voices in a 32-voice pool. The actuator accelerates and then brakes with an opposite force near the end of its travel. Seek distance and velocity set the forces, timing and decay. A park excites a retract impact followed by a latch about 18 ms later. The head moves to the inner landing zone as the coast begins. The output passes through a two-pole enclosure filter (6.1 kHz on the direct path), a DC blocker and a soft limiter.
+
+The [acoustic reference notes](acoustics.md) give the measured frequencies, comparison method and audible differences between the three audition sets.
 
 ## 4. Live Preset Switching (`control.rs`)
 

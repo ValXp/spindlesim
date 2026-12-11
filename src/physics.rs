@@ -26,6 +26,17 @@ pub struct ChsLocation {
     pub sectors_per_track: u32,
 }
 
+// Normalized time keeps the drive preset's physical spin duration. The startup
+// ridge bends toward rated speed. The coast fit uses the descending ridge
+// of the ST314220A (see docs/acoustics.md).
+pub(crate) fn ramp_rpm(start: f32, target: f32, u: f32) -> f32 {
+    if target >= start {
+        target - (target - start) * (1.0 - u).powf(1.65)
+    } else {
+        target + (start - target) * (1.0 - u) * (1.0 + 0.85 * u * (u - 0.45))
+    }
+}
+
 /// Current state of the drive spindle motor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpindleState {
@@ -534,6 +545,7 @@ impl DrivePhysics {
                     started_at_secs: now,
                     duration_secs: dur,
                 };
+                self.current_cylinder = self.geometry.total_cylinders.saturating_sub(1);
                 events.push(MechanicalEvent::HeadPark);
                 events.push(MechanicalEvent::SpinDown {
                     from_rpm: self.geometry.rpm,
