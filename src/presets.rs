@@ -1,8 +1,12 @@
 use std::fmt;
 
+use crate::samples::SampleBankId;
+
 /// Acoustic character parameters that differentiate era-specific drive models.
 #[derive(Debug, Clone, Copy)]
 pub struct AcousticProfile {
+    /// Embedded real recorded closed-case sample bank for this drive/tower character.
+    pub sample_bank: SampleBankId,
     /// Relative spindle ball-bearing whine level (0.0..=1.5).
     pub whine_gain: f32,
     /// Primary bearing whine harmonic multiplier relative to spindle fundamental (RPM/60).
@@ -102,6 +106,7 @@ pub const PRESETS: &[DrivePreset] = &[
         spin_down_secs: 3.2,
         default_cache_mb: 2,
         acoustic: AcousticProfile {
+            sample_bank: SampleBankId::BankA,
             whine_gain: 0.012,
             whine_harmonic: 29.0,
             whine_harmonic_2: 32.5,
@@ -140,6 +145,7 @@ pub const PRESETS: &[DrivePreset] = &[
         spin_down_secs: 3.5,
         default_cache_mb: 2,
         acoustic: AcousticProfile {
+            sample_bank: SampleBankId::BankB,
             whine_gain: 0.008,
             whine_harmonic: 5.3,
             whine_harmonic_2: 16.0,
@@ -178,6 +184,7 @@ pub const PRESETS: &[DrivePreset] = &[
         spin_down_secs: 2.8,
         default_cache_mb: 2,
         acoustic: AcousticProfile {
+            sample_bank: SampleBankId::BankC,
             whine_gain: 0.04,
             whine_harmonic: 12.0,
             whine_harmonic_2: 36.0,
@@ -216,6 +223,7 @@ pub const PRESETS: &[DrivePreset] = &[
         spin_down_secs: 4.0,
         default_cache_mb: 2,
         acoustic: AcousticProfile {
+            sample_bank: SampleBankId::BankB,
             whine_gain: 0.013,
             whine_harmonic: 10.0,
             whine_harmonic_2: 12.0,

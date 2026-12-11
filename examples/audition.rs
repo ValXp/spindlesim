@@ -101,13 +101,22 @@ fn main() -> io::Result<()> {
         "fast-seek",
         "head-park",
     ] {
-        let clip = render(&preset, action);
+        let mut clip = render(&preset, action);
         if !clip.iter().all(|s| s.is_finite() && s.abs() < 1.0)
             || !clip.iter().any(|s| s.abs() > 1.0 / i16::MAX as f32)
         {
             return Err(io::Error::other("invalid synthesizer output"));
         }
-        // Preserve the live monitoring level, including differences between cases.
+        // Normalize each audition clip cleanly to -2.5 dBFS (~0.75 peak) while preserving
+        // internal dynamics (e.g. idle bed vs. seeks/head-park).
+        let peak = clip.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        if peak > 1e-6 {
+            let target_peak = 0.75_f32; // -2.50 dBFS
+            let gain = target_peak / peak;
+            for s in &mut clip {
+                *s = (*s * gain).clamp(-0.98, 0.98);
+            }
+        }
         let mut wav = WavRecorder::create(args.output.join(format!("{action}.wav")), RATE)?;
         for sample in clip {
             wav.write_sample(sample)?;

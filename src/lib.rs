@@ -3,6 +3,7 @@ pub mod control;
 pub mod iscsi;
 pub mod physics;
 pub mod presets;
+pub mod samples;
 pub mod scsi;
 pub mod storage;
 pub mod telemetry;

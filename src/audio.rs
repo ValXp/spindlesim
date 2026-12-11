@@ -1,4 +1,4 @@
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -11,8 +11,9 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::physics::{ramp_rpm, MechanicalEvent};
 use crate::presets::AcousticProfile;
+use crate::samples::{get_bank, sample_linear, sample_loop_linear, SampleBankId};
 
-/// Fast deterministic xorshift32 PRNG for audio-thread noise and subtle per-seek variation.
+/// Fast deterministic xorshift32 PRNG for subtle per-seek slice, pitch, and gain micro-variation.
 struct FastRng(u32);
 
 impl FastRng {
@@ -30,61 +31,20 @@ impl FastRng {
         x
     }
 
+    /// Uniform float in `[0.0, 1.0)`.
+    #[inline]
+    fn next_unit(&mut self) -> f32 {
+        (self.next_u32() as f32) / (u32::MAX as f32 + 1.0)
+    }
+
     /// Uniform float in `[-1.0, 1.0]`.
     #[inline]
     fn next_bipolar(&mut self) -> f32 {
-        (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0
+        self.next_unit() * 2.0 - 1.0
     }
 }
 
-/// Zero-delay-feedback (Cytomic TPT) 2-pole state-variable filter.
-///
-/// Unconditionally stable across all frequencies up to Nyquist and all Q values,
-/// making it safe for continuous RPM sweeps, live preset switches, and high-Q
-/// stamped-steel chassis modal resonances.
-struct TptSvf {
-    ic1eq: f32,
-    ic2eq: f32,
-}
-
-impl TptSvf {
-    fn new() -> Self {
-        Self {
-            ic1eq: 0.0,
-            ic2eq: 0.0,
-        }
-    }
-
-    #[inline]
-    fn process_lp_bp(&mut self, input: f32, freq_hz: f32, q: f32, sample_rate: f32) -> (f32, f32) {
-        let fc = freq_hz.clamp(20.0, sample_rate * 0.45);
-        let g = (std::f32::consts::PI * fc / sample_rate).tan();
-        let k = 1.0 / q.max(0.5);
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        let v3 = input - self.ic2eq;
-        let v1 = a1 * self.ic1eq + a2 * v3;
-        let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
-        self.ic1eq = 2.0 * v1 - self.ic1eq;
-        self.ic2eq = 2.0 * v2 - self.ic2eq;
-        (v2, v1 * k)
-    }
-
-    /// Bandpass output normalized to unity peak gain (0 dB) at `freq_hz`.
-    #[inline]
-    fn process_bandpass(&mut self, input: f32, freq_hz: f32, q: f32, sample_rate: f32) -> f32 {
-        self.process_lp_bp(input, freq_hz, q, sample_rate).1
-    }
-
-    /// 2-pole lowpass output with unity DC gain.
-    #[inline]
-    fn process_lowpass(&mut self, input: f32, freq_hz: f32, q: f32, sample_rate: f32) -> f32 {
-        self.process_lp_bp(input, freq_hz, q, sample_rate).0
-    }
-}
-
-/// First-order DC blocker (~22 Hz highpass) to keep chassis low-end centered.
+/// First-order DC blocker (~22 Hz highpass) to keep output centered without coloring low-end.
 struct DcBlocker {
     prev_in: f32,
     prev_out: f32,
@@ -110,34 +70,6 @@ impl DcBlocker {
     }
 }
 
-/// Case radiation from the measured low panel modes and weaker bay resonances.
-struct ChassisResonatorBank {
-    panel_mode: TptSvf,
-    cage_mode: TptSvf,
-    mount_mode: TptSvf,
-    ring_mode: TptSvf,
-}
-
-impl ChassisResonatorBank {
-    fn new() -> Self {
-        Self {
-            panel_mode: TptSvf::new(),
-            cage_mode: TptSvf::new(),
-            mount_mode: TptSvf::new(),
-            ring_mode: TptSvf::new(),
-        }
-    }
-
-    #[inline]
-    fn process(&mut self, force: f32, contact: f32, panel_hz: f32, tick_hz: f32, sr: f32) -> f32 {
-        let panel = self.panel_mode.process_bandpass(force, panel_hz, 2.8, sr);
-        let frame = self.cage_mode.process_bandpass(force, panel_hz * 1.39, 2.2, sr);
-        let bay = self.mount_mode.process_bandpass(force, 393.0, 2.5, sr);
-        let tick = self.ring_mode.process_bandpass(contact, tick_hz, 1.9, sr);
-        0.91 * panel + 0.54 * frame + 0.12 * bay + tick
-    }
-}
-
 #[derive(Clone, Copy)]
 enum SpindleRamp {
     Idle {
@@ -152,73 +84,77 @@ enum SpindleRamp {
 }
 
 #[derive(Clone, Copy)]
-struct TransientVoice {
-    active: bool,
-    delay_samples: u32,
-    age_samples: u32,
-    total_samples: u32,
-    amp: f32,
-    // Pole of a critically damped force pulse. Both states start at the event,
-    // so the output rises and falls continuously without a pitched oscillator.
-    pole: f32,
-    drive: f32,
-    displacement: f32,
-    grit: f32,
+enum SpindlePlayback {
+    Stopped,
+    SpinningUp {
+        pos: f64,
+        rate: f64,
+        target_rpm: f32,
+    },
+    Running,
+    SpinningDown {
+        pos: f64,
+        rate: f64,
+        xfade_rem: u32,
+        xfade_total: u32,
+    },
 }
 
-impl TransientVoice {
+#[derive(Clone, Copy)]
+enum VoiceKind {
+    Seek(usize),
+    HeadPark,
+}
+
+#[derive(Clone, Copy)]
+struct SampleVoice {
+    active: bool,
+    bank_id: SampleBankId,
+    kind: VoiceKind,
+    delay_samples: u32,
+    pos: f64,
+    rate: f64,
+    gain: f32,
+}
+
+impl SampleVoice {
     const EMPTY: Self = Self {
         active: false,
+        bank_id: SampleBankId::BankA,
+        kind: VoiceKind::Seek(0),
         delay_samples: 0,
-        age_samples: 0,
-        total_samples: 0,
-        amp: 0.0,
-        pole: 0.0,
-        drive: 0.0,
-        displacement: 0.0,
-        grit: 0.0,
+        pos: 0.0,
+        rate: 1.0,
+        gain: 0.0,
     };
 }
 
-/// Pure DSP hard-drive sound synthesizer (no I/O, real-time safe).
+const MAX_VOICES: usize = 12;
+
+/// Real-sample-driven hard-drive sound engine (no I/O, real-time safe).
 ///
-/// Models structure-borne mechanical vibration (spindle motor harmonics,
-/// pre-FDB ball-bearing whine, low-frequency bearing-roughness rumble, and
-/// voice-coil actuator recoil/braking impulses) coupled into a 2000s
-/// stamped-steel drive-cage and ATX PC chassis modal filter bank.
+/// Plays embedded real recorded closed-case hard drive samples (spin-up,
+/// seamlessly crossfaded steady idle hum, spin-down coast, multi-slice
+/// mechanical seeks with organic pitch/velocity/timing variation, and real
+/// mechanical head-park) driven dynamically by live disk I/O events.
 pub struct HddSynth {
     sample_rate: f32,
-    noise_density_scale: f32,
     profile: AcousticProfile,
-    /// Smoothed continuous timbre parameters so live preset switches are click-free.
-    cur_whine_gain: f32,
-    cur_whine_harmonic: f32,
-    cur_whine_harmonic_2: f32,
-    cur_rumble_gain: f32,
-    cur_chassis_coupling: f32,
-    cur_cage_ring_gain: f32,
+    bank_id: SampleBankId,
+    prev_bank_id: SampleBankId,
+    bank_xfade_rem: u32,
+    bank_xfade_total: u32,
     master_volume: f32,
     spindle_volume: f32,
-    spindle: SpindleRamp,
-    phase_fund: f32,
-    phase_whine1: f32,
-    phase_whine2: f32,
-    rumble_svf: TptSvf,
-    roughness_svf: TptSvf,
-    bearing_svf: TptSvf,
-    panel_hz: f32,
-    tick_hz: f32,
-    cur_bearing_gain: f32,
-    cur_shaft_gain: f32,
-    cur_air_gain: f32,
-    cur_bearing_hz: f32,
-    unpark_slot: Option<usize>,
-    chassis: ChassisResonatorBank,
-    enclosure_lpf: TptSvf,
+    ramp: SpindleRamp,
+    current_rpm: f32,
+    playback: SpindlePlayback,
+    idle_loop_pos: f64,
+    prev_idle_loop_pos: f64,
+    voices: [SampleVoice; MAX_VOICES],
+    last_seek_slice: usize,
     dc_blocker: DcBlocker,
     rng: FastRng,
-    voices: [TransientVoice; 32],
-    next_voice: usize,
 }
 
 impl HddSynth {
@@ -228,59 +164,36 @@ impl HddSynth {
         master_volume: f32,
         spindle_volume: f32,
     ) -> Self {
-        let sr = sample_rate.max(8000.0);
+        let sr = sample_rate.max(8_000.0);
+        // Pre-warm the selected sample bank outside the real-time loop.
+        let _ = get_bank(profile.sample_bank);
         Self {
             sample_rate: sr,
-            noise_density_scale: (sr / 48_000.0).sqrt(),
             profile,
-            cur_whine_gain: profile.whine_gain,
-            cur_whine_harmonic: profile.whine_harmonic,
-            cur_whine_harmonic_2: profile.whine_harmonic_2,
-            cur_rumble_gain: profile.rumble_gain,
-            cur_chassis_coupling: profile.chassis_coupling,
-            cur_cage_ring_gain: profile.cage_ring_gain,
+            bank_id: profile.sample_bank,
+            prev_bank_id: profile.sample_bank,
+            bank_xfade_rem: 0,
+            bank_xfade_total: 1,
             master_volume: master_volume.clamp(0.0, 2.0),
             spindle_volume: spindle_volume.clamp(0.0, 2.0),
-            spindle: SpindleRamp::Idle { rpm: 0.0 },
-            phase_fund: 0.0,
-            phase_whine1: 0.0,
-            phase_whine2: 0.0,
-            rumble_svf: TptSvf::new(),
-            roughness_svf: TptSvf::new(),
-            bearing_svf: TptSvf::new(),
-            panel_hz: profile.seek_body_hz,
-            tick_hz: profile.seek_click_hz,
-            cur_bearing_gain: profile.bearing_gain,
-            cur_shaft_gain: profile.shaft_gain,
-            cur_air_gain: profile.air_gain,
-            cur_bearing_hz: profile.bearing_hz,
-            unpark_slot: None,
-            chassis: ChassisResonatorBank::new(),
-            enclosure_lpf: TptSvf::new(),
+            ramp: SpindleRamp::Idle { rpm: 0.0 },
+            current_rpm: 0.0,
+            playback: SpindlePlayback::Stopped,
+            idle_loop_pos: 0.0,
+            prev_idle_loop_pos: 0.0,
+            voices: [SampleVoice::EMPTY; MAX_VOICES],
+            last_seek_slice: usize::MAX,
             dc_blocker: DcBlocker::new(sr),
-            rng: FastRng::new(0x5A17_C0DE),
-            voices: [TransientVoice::EMPTY; 32],
-            next_voice: 0,
+            rng: FastRng::new(0x5A17_9C3D),
         }
+    }
+
+    pub fn current_rpm(&self) -> f32 {
+        self.current_rpm
     }
 
     pub fn profile(&self) -> AcousticProfile {
         self.profile
-    }
-
-    pub fn current_rpm(&self) -> f32 {
-        match self.spindle {
-            SpindleRamp::Idle { rpm } => rpm,
-            SpindleRamp::Ramping {
-                start_rpm,
-                target_rpm,
-                elapsed,
-                duration,
-            } => {
-                let u = (elapsed / duration.max(0.01)).clamp(0.0, 1.0);
-                ramp_rpm(start_rpm, target_rpm, u)
-            }
-        }
     }
 
     pub fn apply_event(&mut self, event: MechanicalEvent) {
@@ -289,115 +202,259 @@ impl HddSynth {
                 target_rpm,
                 duration_secs,
             } => {
-                let cur = self.current_rpm();
-                self.spindle = SpindleRamp::Ramping {
-                    start_rpm: cur,
-                    target_rpm: target_rpm as f32,
+                let dur = (duration_secs as f32).max(0.05);
+                let target = target_rpm as f32;
+                let bank = get_bank(self.bank_id);
+                let total_out_samples = (dur as f64) * (self.sample_rate as f64);
+                let rate =
+                    (bank.spin_up.len() as f64 / total_out_samples.max(1.0)).clamp(0.15, 32.0);
+                self.ramp = SpindleRamp::Ramping {
+                    start_rpm: self.current_rpm,
+                    target_rpm: target,
                     elapsed: 0.0,
-                    duration: duration_secs.max(0.1) as f32,
+                    duration: dur,
                 };
-                self.contact(0.0, 1.3, 0.06, 0.1);
-                let slot = self.next_voice;
-                self.contact(duration_secs as f32 * 850.0, 0.55, 0.12, 0.40);
-                self.unpark_slot = Some(slot);
+                self.playback = SpindlePlayback::SpinningUp {
+                    pos: 0.0,
+                    rate,
+                    target_rpm: target,
+                };
             }
             MechanicalEvent::SpinDown {
-                from_rpm: _,
+                from_rpm,
                 duration_secs,
             } => {
-                if let Some(slot) = self.unpark_slot.take() {
-                    if self.voices[slot].delay_samples > 0 {
-                        self.voices[slot].active = false;
+                let dur = (duration_secs as f32).max(0.05);
+                let start = if self.current_rpm > 10.0 {
+                    self.current_rpm
+                } else {
+                    from_rpm as f32
+                };
+                let bank = get_bank(self.bank_id);
+                let total_out_samples = (dur as f64) * (self.sample_rate as f64);
+                let rate =
+                    (bank.spin_down.len() as f64 / total_out_samples.max(1.0)).clamp(0.15, 32.0);
+                let xfade = ((self.sample_rate * 0.030) as u32).max(1);
+                // Cancel any pending delayed seek voices during shutdown.
+                for v in &mut self.voices {
+                    if v.active && v.delay_samples > 0 && matches!(v.kind, VoiceKind::Seek(_)) {
+                        v.active = false;
                     }
                 }
-                let cur = self.current_rpm();
-                self.spindle = SpindleRamp::Ramping {
-                    start_rpm: cur,
+                self.ramp = SpindleRamp::Ramping {
+                    start_rpm: start,
                     target_rpm: 0.0,
                     elapsed: 0.0,
-                    duration: duration_secs.max(0.1) as f32,
+                    duration: dur,
+                };
+                self.playback = SpindlePlayback::SpinningDown {
+                    pos: 0.0,
+                    rate,
+                    xfade_rem: xfade,
+                    xfade_total: xfade,
                 };
             }
             MechanicalEvent::Seek {
-                distance_cylinders: _,
                 distance_fraction,
                 duration_ms,
                 velocity_norm,
+                ..
             } => {
-                let travel = distance_fraction.clamp(0.0, 1.0).sqrt();
-                let velocity = velocity_norm.clamp(0.1, 1.0);
-                let force = (0.09 + 0.45 * velocity + 0.16 * travel) * self.profile.seek_gain;
-                let width = (0.38 + 0.24 * travel) / self.profile.seek_damping;
-                self.contact(0.0, width, force, 0.65);
-                if duration_ms > 2.2 {
-                    let brake = duration_ms * (0.73 + 0.05 * self.rng.next_bipolar());
-                    self.contact(brake, width * 1.2, -force * (0.57 + 0.25 * travel), 0.85);
-                }
+                self.trigger_seek(distance_fraction, duration_ms, velocity_norm);
             }
             MechanicalEvent::HeadPark => {
-                // The arm first loads the stop, the latch takes the load and a
-                // much smaller rebound settles. All three excite the same case.
-                let travel = 11.0 + 2.0 * self.rng.next_bipolar();
-                let force = self.profile.seek_gain;
-                self.contact(0.0, 1.35, -0.065 * force, 0.22);
-                self.contact(travel, 0.80, 0.31 * force, 0.42);
-                self.contact(travel + 3.3, 0.48, -0.09 * force, 0.60);
+                self.trigger_head_park();
             }
             MechanicalEvent::SwitchProfile {
                 profile,
                 target_rpm,
                 ramp_secs,
             } => {
+                let new_bank = profile.sample_bank;
+                let _ = get_bank(new_bank);
+                if new_bank != self.bank_id && !matches!(self.playback, SpindlePlayback::Stopped) {
+                    self.prev_bank_id = self.bank_id;
+                    self.prev_idle_loop_pos = self.idle_loop_pos;
+                    self.bank_id = new_bank;
+                    self.idle_loop_pos = 0.0;
+                    let xf = ((self.sample_rate * 0.18) as u32).max(1);
+                    self.bank_xfade_rem = xf;
+                    self.bank_xfade_total = xf;
+                } else {
+                    self.bank_id = new_bank;
+                    self.prev_bank_id = new_bank;
+                    self.bank_xfade_rem = 0;
+                }
                 self.profile = profile;
-                // Only smoothly ramp RPM if the spindle is currently spinning or spinning up.
-                let should_ramp = match self.spindle {
-                    SpindleRamp::Idle { rpm } => rpm > 5.0,
-                    SpindleRamp::Ramping { target_rpm: t, .. } => t > 5.0,
-                };
-                if should_ramp {
-                    let cur = self.current_rpm();
-                    let target = target_rpm as f32;
-                    if (cur - target).abs() > 1.0 {
-                        self.spindle = SpindleRamp::Ramping {
-                            start_rpm: cur,
-                            target_rpm: target,
-                            elapsed: 0.0,
-                            duration: ramp_secs.max(0.05) as f32,
-                        };
-                    }
+
+                if matches!(self.playback, SpindlePlayback::Running)
+                    || matches!(self.playback, SpindlePlayback::SpinningUp { .. })
+                {
+                    let dur = (ramp_secs as f32).max(0.05);
+                    self.ramp = SpindleRamp::Ramping {
+                        start_rpm: self.current_rpm,
+                        target_rpm: target_rpm as f32,
+                        elapsed: 0.0,
+                        duration: dur,
+                    };
                 }
             }
         }
     }
 
-    fn contact(&mut self, delay_ms: f32, width_ms: f32, strength: f32, grit: f32) {
-        let width = width_ms * (1.0 + 0.17 * self.rng.next_bipolar());
-        let tau = (self.sample_rate * width * 0.001).max(1.0);
-        let voice = TransientVoice {
-            active: true,
-            delay_samples: (self.sample_rate * delay_ms * 0.001).round() as u32,
-            age_samples: 0,
-            total_samples: (tau * 10.0).ceil() as u32,
-            amp: strength * (1.0 + 0.18 * self.rng.next_bipolar()),
-            pole: (-1.0 / tau).exp(),
-            drive: std::f32::consts::E,
-            displacement: 0.0,
-            grit,
-        };
-        if self.unpark_slot == Some(self.next_voice) {
-            self.unpark_slot = None;
+    fn allocate_voice(&mut self) -> usize {
+        if let Some(idx) = self.voices.iter().position(|v| !v.active) {
+            return idx;
         }
-        self.voices[self.next_voice] = voice;
-        self.next_voice = (self.next_voice + 1) % self.voices.len();
+        // Steal the oldest active seek voice (prefer preserving HeadPark).
+        let mut best_idx = 0;
+        let mut best_pos = -1.0_f64;
+        for (i, v) in self.voices.iter().enumerate() {
+            if matches!(v.kind, VoiceKind::HeadPark) {
+                continue;
+            }
+            if v.pos > best_pos {
+                best_pos = v.pos;
+                best_idx = i;
+            }
+        }
+        best_idx
     }
 
-    /// Generate the next mono sample in `[-1.0, 1.0]`.
+    fn pick_seek_slice(&mut self, start: usize, end: usize) -> usize {
+        let span = (end - start).max(1);
+        let mut choice = start + (self.rng.next_u32() as usize % span);
+        if span > 1 && choice == self.last_seek_slice {
+            choice = start + ((choice - start + 1) % span);
+        }
+        self.last_seek_slice = choice;
+        choice
+    }
+
+    fn trigger_seek(&mut self, distance_fraction: f32, duration_ms: f32, velocity_norm: f32) {
+        let bank = get_bank(self.bank_id);
+        let n_slices = bank.seeks.len();
+        if n_slices == 0 {
+            return;
+        }
+
+        let dist = distance_fraction.clamp(0.0, 1.0);
+        let vel = velocity_norm.clamp(0.0, 1.0);
+
+        // Select natural real-recording energy tier: short ticks, medium seeks, heavy full-stroke knocks.
+        let (tier_lo, tier_hi) = if dist < 0.06 {
+            (0, (n_slices / 3).max(1))
+        } else if dist < 0.42 {
+            (n_slices / 3, ((n_slices * 2) / 3).max(n_slices / 3 + 1))
+        } else {
+            ((n_slices * 2) / 3, n_slices)
+        };
+        let slice_idx = self.pick_seek_slice(tier_lo, tier_hi);
+
+        // Count active seek voices for smooth dynamic density control during fast random I/O.
+        let active_seeks = self
+            .voices
+            .iter()
+            .filter(|v| v.active && matches!(v.kind, VoiceKind::Seek(_)))
+            .count();
+        let density_scale = 1.0 / (1.0 + 0.16 * active_seeks as f32);
+
+        // Natural gain progression from light track-to-track ticks to heavy full-stroke knocks.
+        let profile_scale = (self.profile.seek_gain / 0.72).clamp(0.65, 1.25);
+        let base_gain = (0.34 + 0.48 * dist.powf(0.45) + 0.18 * vel) * profile_scale;
+        let micro_gain = 1.0 + 0.08 * self.rng.next_bipolar();
+        let gain = (base_gain * micro_gain * density_scale).clamp(0.18, 1.05);
+
+        // Subtle organic pitch/rate variation (±6%, slightly deeper on full-stroke seeks).
+        let base_rate = (bank.sample_rate as f64) / (self.sample_rate as f64);
+        let dist_pitch = 1.03 - 0.07 * dist as f64;
+        let pitch_jitter = 1.0 + 0.055 * (self.rng.next_bipolar() as f64);
+        let rate = (base_rate * dist_pitch * pitch_jitter).clamp(0.1, 4.0);
+
+        let slot = self.allocate_voice();
+        self.voices[slot] = SampleVoice {
+            active: true,
+            bank_id: self.bank_id,
+            kind: VoiceKind::Seek(slice_idx),
+            delay_samples: 0,
+            pos: 0.0,
+            rate,
+            gain,
+        };
+
+        // Long seeks have a distinct second mechanical braking/settling knock at the target cylinder.
+        if dist >= 0.40 && duration_ms >= 9.0 {
+            let brake_delay_s = (duration_ms.clamp(9.0, 22.0) * 0.56) / 1000.0;
+            let brake_delay = (brake_delay_s * self.sample_rate).round() as u32;
+            let brake_slice = self.pick_seek_slice(0, ((n_slices * 2) / 3).max(1));
+            let brake_rate =
+                (base_rate * (0.98 + 0.05 * self.rng.next_bipolar() as f64)).clamp(0.1, 4.0);
+            let brake_slot = self.allocate_voice();
+            self.voices[brake_slot] = SampleVoice {
+                active: true,
+                bank_id: self.bank_id,
+                kind: VoiceKind::Seek(brake_slice),
+                delay_samples: brake_delay,
+                pos: 0.0,
+                rate: brake_rate,
+                gain: gain * 0.40,
+            };
+        }
+    }
+
+    fn trigger_head_park(&mut self) {
+        let bank = get_bank(self.bank_id);
+        if bank.head_park.is_empty() {
+            return;
+        }
+        let base_rate = (bank.sample_rate as f64) / (self.sample_rate as f64);
+        let rate = (base_rate * (1.0 + 0.025 * self.rng.next_bipolar() as f64)).clamp(0.1, 4.0);
+        let slot = self.allocate_voice();
+        self.voices[slot] = SampleVoice {
+            active: true,
+            bank_id: self.bank_id,
+            kind: VoiceKind::HeadPark,
+            delay_samples: 0,
+            pos: 0.0,
+            rate,
+            gain: 0.86,
+        };
+    }
+
+    #[inline]
+    fn sample_idle_with_xfade(&mut self) -> f32 {
+        let bank = get_bank(self.bank_id);
+        let rpm_ratio = (self.current_rpm / bank.nominal_rpm).clamp(0.35, 1.5);
+        let step = (bank.sample_rate as f64 / self.sample_rate as f64) * (rpm_ratio as f64);
+        let cur = sample_loop_linear(&bank.idle, self.idle_loop_pos);
+        self.idle_loop_pos = (self.idle_loop_pos + step).rem_euclid(bank.idle.len().max(1) as f64);
+
+        if self.bank_xfade_rem > 0 {
+            let prev_bank = get_bank(self.prev_bank_id);
+            let prev_step =
+                (prev_bank.sample_rate as f64 / self.sample_rate as f64) * (rpm_ratio as f64);
+            let prev = sample_loop_linear(&prev_bank.idle, self.prev_idle_loop_pos);
+            self.prev_idle_loop_pos = (self.prev_idle_loop_pos + prev_step)
+                .rem_euclid(prev_bank.idle.len().max(1) as f64);
+
+            let t = 1.0 - (self.bank_xfade_rem as f32 / self.bank_xfade_total.max(1) as f32);
+            let angle = t * (PI * 0.5);
+            self.bank_xfade_rem -= 1;
+            prev * angle.cos() + cur * angle.sin()
+        } else {
+            cur
+        }
+    }
+
+    #[inline]
     pub fn next_sample(&mut self) -> f32 {
         let dt = 1.0 / self.sample_rate;
 
-        // Advance spindle ramp.
-        let rpm = match &mut self.spindle {
-            SpindleRamp::Idle { rpm } => *rpm,
+        // 1. Update RPM telemetry curve.
+        match &mut self.ramp {
+            SpindleRamp::Idle { rpm } => {
+                self.current_rpm = *rpm;
+            }
             SpindleRamp::Ramping {
                 start_rpm,
                 target_rpm,
@@ -405,91 +462,101 @@ impl HddSynth {
                 duration,
             } => {
                 *elapsed += dt;
-                if *elapsed >= *duration {
+                let u = (*elapsed / *duration).clamp(0.0, 1.0);
+                self.current_rpm = ramp_rpm(*start_rpm, *target_rpm, u);
+                if u >= 1.0 {
                     let final_rpm = *target_rpm;
-                    self.spindle = SpindleRamp::Idle { rpm: final_rpm };
-                    final_rpm
+                    self.current_rpm = final_rpm;
+                    self.ramp = SpindleRamp::Idle { rpm: final_rpm };
+                }
+            }
+        }
+
+        // 2. Render spindle sample playback (spin-up -> seamless idle loop -> spin-down -> silence).
+        let spindle_sample = match self.playback {
+            SpindlePlayback::Stopped => 0.0,
+            SpindlePlayback::SpinningUp {
+                mut pos,
+                rate,
+                target_rpm,
+            } => {
+                let bank = get_bank(self.bank_id);
+                let len = bank.spin_up.len();
+                if len == 0 {
+                    self.playback = SpindlePlayback::Running;
+                    self.sample_idle_with_xfade()
                 } else {
-                    let u = (*elapsed / *duration).clamp(0.0, 1.0);
-                    ramp_rpm(*start_rpm, *target_rpm, u)
+                    let su = sample_linear(&bank.spin_up, pos);
+                    let progress = (pos / len as f64) as f32;
+                    pos += rate;
+                    if pos >= len as f64 {
+                        self.playback = SpindlePlayback::Running;
+                        self.sample_idle_with_xfade()
+                    } else {
+                        self.playback = SpindlePlayback::SpinningUp {
+                            pos,
+                            rate,
+                            target_rpm,
+                        };
+                        // Equal-power crossfade into steady idle over the final 12% of spin-up.
+                        if progress > 0.88 {
+                            let idle = self.sample_idle_with_xfade();
+                            let t = ((progress - 0.88) / 0.12).clamp(0.0, 1.0);
+                            let angle = t * (PI * 0.5);
+                            su * angle.cos() + idle * angle.sin()
+                        } else {
+                            su
+                        }
+                    }
+                }
+            }
+            SpindlePlayback::Running => self.sample_idle_with_xfade(),
+            SpindlePlayback::SpinningDown {
+                mut pos,
+                rate,
+                mut xfade_rem,
+                xfade_total,
+            } => {
+                let bank = get_bank(self.bank_id);
+                let len = bank.spin_down.len();
+                if len == 0 || pos >= len as f64 {
+                    self.playback = SpindlePlayback::Stopped;
+                    0.0
+                } else {
+                    let mut sd = sample_linear(&bank.spin_down, pos);
+                    let progress = (pos / len as f64) as f32;
+                    // Smooth cosine fade to exact silence over final 12% of spin-down.
+                    if progress > 0.88 {
+                        let t = ((progress - 0.88) / 0.12).clamp(0.0, 1.0);
+                        sd *= 0.5 * (1.0 + (t * PI).cos());
+                    }
+                    pos += rate;
+                    let out = if xfade_rem > 0 {
+                        let idle = self.sample_idle_with_xfade();
+                        let t = 1.0 - (xfade_rem as f32 / xfade_total.max(1) as f32);
+                        let angle = t * (PI * 0.5);
+                        xfade_rem -= 1;
+                        idle * angle.cos() + sd * angle.sin()
+                    } else {
+                        sd
+                    };
+                    if pos >= len as f64 {
+                        self.playback = SpindlePlayback::Stopped;
+                    } else {
+                        self.playback = SpindlePlayback::SpinningDown {
+                            pos,
+                            rate,
+                            xfade_rem,
+                            xfade_total,
+                        };
+                    }
+                    out
                 }
             }
         };
 
-        let mut direct_mix = 0.0f32;
-        let mut chassis_body_exc = 0.0f32;
-        let mut chassis_ring_exc = 0.0f32;
-        let white = self.rng.next_bipolar() * self.noise_density_scale;
-
-        // Smoothly slew continuous timbre parameters (~40 ms time constant)
-        // so live preset switches crossfade without clicks or pops.
-        let smooth_alpha = (dt / 0.04).min(1.0);
-        self.cur_whine_gain += (self.profile.whine_gain - self.cur_whine_gain) * smooth_alpha;
-        self.cur_whine_harmonic +=
-            (self.profile.whine_harmonic - self.cur_whine_harmonic) * smooth_alpha;
-        self.cur_whine_harmonic_2 +=
-            (self.profile.whine_harmonic_2 - self.cur_whine_harmonic_2) * smooth_alpha;
-        self.cur_rumble_gain += (self.profile.rumble_gain - self.cur_rumble_gain) * smooth_alpha;
-        self.cur_chassis_coupling +=
-            (self.profile.chassis_coupling - self.cur_chassis_coupling) * smooth_alpha;
-        self.cur_cage_ring_gain +=
-            (self.profile.cage_ring_gain - self.cur_cage_ring_gain) * smooth_alpha;
-
-        self.panel_hz += (self.profile.seek_body_hz - self.panel_hz) * smooth_alpha;
-        self.tick_hz += (self.profile.seek_click_hz - self.tick_hz) * smooth_alpha;
-        self.cur_shaft_gain += (self.profile.shaft_gain - self.cur_shaft_gain) * smooth_alpha;
-        self.cur_air_gain += (self.profile.air_gain - self.cur_air_gain) * smooth_alpha;
-        self.cur_bearing_hz += (self.profile.bearing_hz - self.cur_bearing_hz) * smooth_alpha;
-        self.cur_bearing_gain += (self.profile.bearing_gain - self.cur_bearing_gain) * smooth_alpha;
-        // Rotating imbalance follows shaft phase. Broadband bearing excitation
-        // rings the housing at a stationary pitch, also while RPM is changing.
-        if rpm > 5.0 {
-            let f0 = rpm / 60.0;
-            let rpm_norm = (rpm / 7200.0).clamp(0.0, 1.5);
-            let spin_env = rpm_norm.powf(1.25);
-
-            self.phase_fund = (self.phase_fund + TAU * f0 * dt) % TAU;
-            self.phase_whine1 =
-                (self.phase_whine1 + TAU * f0 * self.cur_whine_harmonic * dt) % TAU;
-            self.phase_whine2 =
-                (self.phase_whine2 + TAU * f0 * self.cur_whine_harmonic_2 * dt) % TAU;
-
-            // The one-metre tower recording retains a weak third shaft harmonic.
-            let motor = self.cur_shaft_gain * (self.phase_fund.sin()
-                + 0.045 * (2.0 * self.phase_fund).sin()
-                + 0.18 * (3.0 * self.phase_fund).sin());
-            let am = 0.92 + 0.08 * self.phase_fund.sin();
-            let whine = (self.phase_whine1.sin() + 0.55 * self.phase_whine2.sin()) * am;
-            let bearing = self.bearing_svf.process_bandpass(
-                white, self.cur_bearing_hz, 6.0, self.sample_rate,
-            );
-            // Low-frequency bearing-roughness mechanical rumble (strictly below ~420 Hz).
-            let rumble_freq = (85.0 + 115.0 * rpm_norm).clamp(70.0, 260.0);
-            let rumble = self
-                .rumble_svf
-                .process_bandpass(white, rumble_freq, 2.4, self.sample_rate);
-            let rough_cutoff = (160.0 + 180.0 * rpm_norm).clamp(120.0, 420.0);
-            let rough_mod = 0.85 + 0.15 * (2.0 * self.phase_fund).sin();
-            let roughness = self
-                .roughness_svf
-                .process_lowpass(white, rough_cutoff, 0.9, self.sample_rate)
-                * rough_mod;
-
-            // Subtle mechanical shaft/mount resonance emphasis passing through ~2800 RPM.
-            let res_bump = 1.0 + 0.35 * (-((rpm - 2800.0) / 700.0).powi(2)).exp();
-
-            // Direct sealed-drive radiation (motor fundamental + tonal bearing whine + subtle rumble).
-            // Only a small amount of airborne drive sound escapes the tower.
-            // There is no broadband fan or airflow source in this drive model.
-            let leakage = motor * 0.055 + whine * self.cur_whine_gain
-                + bearing * self.cur_bearing_gain * am;
-            direct_mix += spin_env * self.spindle_volume * self.cur_air_gain * leakage;
-            let mount = motor * 0.052 + rumble * self.cur_rumble_gain * 0.08 * res_bump
-                + roughness * self.cur_rumble_gain * 0.04;
-            chassis_body_exc += spin_env * self.spindle_volume * self.cur_chassis_coupling * mount;
-        }
-
-        // 2. Polyphonic voice-coil actuator recoil/braking impulses & head-park transients.
+        // 3. Render active polyphonic real mechanical seek & head-park voices.
+        let mut transient_sum = 0.0_f32;
         for v in &mut self.voices {
             if !v.active {
                 continue;
@@ -498,33 +565,52 @@ impl HddSynth {
                 v.delay_samples -= 1;
                 continue;
             }
-            if v.age_samples >= v.total_samples {
+            let bank = get_bank(v.bank_id);
+            let buf: &[f32] = match v.kind {
+                VoiceKind::Seek(idx) => {
+                    if idx < bank.seeks.len() {
+                        &bank.seeks[idx]
+                    } else {
+                        &[]
+                    }
+                }
+                VoiceKind::HeadPark => &bank.head_park,
+            };
+            if v.pos >= buf.len() as f64 {
                 v.active = false;
                 continue;
             }
-
-            v.displacement += (1.0 - v.pole) * (v.drive - v.displacement);
-            v.drive *= v.pole;
-            let force = v.amp * v.displacement;
-            let contact = force * v.grit * self.rng.next_bipolar() * self.noise_density_scale;
-            chassis_body_exc += (force + 0.72 * contact) * self.cur_chassis_coupling;
-            chassis_ring_exc += (force + 3.0 * contact) * self.cur_cage_ring_gain;
-            direct_mix += contact * self.cur_air_gain;
-            v.age_samples += 1;
+            transient_sum += sample_linear(buf, v.pos) * v.gain;
+            v.pos += v.rate;
+            if v.pos >= buf.len() as f64 {
+                v.active = false;
+            }
         }
 
-        // 3. Coupled 2000s stamped-steel drive-cage / PC chassis modal filter bank + sealed
-        //    enclosure high-frequency rolloff + DC blocker + soft limiter.
-        let chassis_out = self
-            .chassis
-            .process(chassis_body_exc, chassis_ring_exc, self.panel_hz, self.tick_hz, self.sample_rate);
-        let direct_filtered = self
-            .enclosure_lpf
-            .process_lowpass(direct_mix, 1100.0, 0.707, self.sample_rate);
-        let combined = self.dc_blocker.process(direct_filtered + chassis_out);
+        // 4. Mix spindle + transients, block DC, and apply gentle soft ceiling to prevent clipping.
+        let raw = spindle_sample * self.spindle_volume + transient_sum;
+        if raw == 0.0 && matches!(self.playback, SpindlePlayback::Stopped) {
+            let blocked = self.dc_blocker.process(0.0);
+            if blocked.abs() < 1e-6 {
+                return 0.0;
+            }
+            return blocked * self.master_volume;
+        }
+        let centered = self.dc_blocker.process(raw) * self.master_volume;
+        soft_limit(centered)
+    }
+}
 
-        // Master gain + gentle tanh soft-limiter so rapid seeks never digitally clip.
-        (combined * self.master_volume).tanh()
+/// Transparent soft limiter: strictly linear below 0.85, smoothly saturates toward ±0.98.
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let excess = (ax - 0.85) / 0.13;
+        let limited = 0.85 + 0.13 * excess.tanh();
+        limited.copysign(x)
     }
 }
 
