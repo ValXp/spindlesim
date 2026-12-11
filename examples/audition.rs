@@ -93,8 +93,7 @@ fn main() -> io::Result<()> {
     let args = Args::parse();
     let preset =
         resolve_preset(&args.preset).ok_or_else(|| io::Error::other("unknown drive preset"))?;
-    let mut clips = Vec::new();
-    let mut peak = 0.0_f32;
+    std::fs::create_dir_all(&args.output)?;
     for action in [
         "spin-up",
         "spin-down",
@@ -103,24 +102,15 @@ fn main() -> io::Result<()> {
         "head-park",
     ] {
         let clip = render(&preset, action);
-        for &sample in &clip {
-            if !sample.is_finite() {
-                return Err(io::Error::other("non-finite synthesizer output"));
-            }
-            peak = peak.max(sample.abs());
+        if !clip.iter().all(|s| s.is_finite() && s.abs() < 1.0)
+            || !clip.iter().any(|s| s.abs() > 1.0 / i16::MAX as f32)
+        {
+            return Err(io::Error::other("invalid synthesizer output"));
         }
-        clips.push((action, clip));
-    }
-    if peak == 0.0 {
-        return Err(io::Error::other("silent audition"));
-    }
-    // A single gain across the five clips preserves idle/seek/park dynamics.
-    let gain = 10_f32.powf(-2.0 / 20.0) / peak;
-    std::fs::create_dir_all(&args.output)?;
-    for (action, clip) in clips {
+        // Preserve the live monitoring level, including differences between cases.
         let mut wav = WavRecorder::create(args.output.join(format!("{action}.wav")), RATE)?;
         for sample in clip {
-            wav.write_sample(sample * gain)?;
+            wav.write_sample(sample)?;
         }
         wav.finalize()?;
     }

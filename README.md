@@ -2,7 +2,7 @@
 
 A mechanically accurate ~2000–2002 30 GB IDE hard drive simulator with a local iSCSI target and real-time synthesized speaker audio.
 
-Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to experience authentic Zoned Bit Recording (ZBR) throughput, non-linear actuator seek latency, rotational latency, spindle spin-up/spin-down, and real-time ball-bearing whine and seek clacks through your host speakers.
+Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to experience authentic Zoned Bit Recording (ZBR) throughput, non-linear actuator seek latency, rotational latency, spindle spin-up/spin-down, and the quiet spindle hum and seek chatter of a closed desktop tower through your host speakers.
 
 ## Features
 
@@ -18,7 +18,7 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
   - Recording-calibrated shaft tones, bearing noise and drive-cage resonances. The same synthesizer drives the speakers, live WAV recorder and offline samples. See the [recording measurements and audition commands](docs/acoustics.md).
   - Spindle spin-up/spin-down pitch ramps sweeping naturally through chassis modes, with independent `--spindle-volume` control.
   - Polyphonic voice-coil actuator recoil and braking impulses scaled by seek distance and actuator velocity (rapid crisp ticks during defrag/boot, weighty chassis-resonant clacks on full-stroke seeks).
-  - Distinct two-stage head-park ramp clunk and latch snap on spin-down.
+  - Damped retract, latch and rebound on spin-down.
 - **Live mechanical hard drive visualizer (`spindlesim viz` / `--viz`)**:
   - Compact, resizable native cutaway window showing the brushed-aluminum chassis, spinning metallic platter synced to live RPM, ZBR zone rings, glowing cyan read and amber write track highlights, and pivoting voice-coil actuator arm sweeping smoothly across cylinders.
   - Connects over the local loopback control socket (`TELEMETRY` / `STREAM`) without blocking iSCSI I/O or audio, so you can open or close the visualizer anytime without restarting `spindlesim` or VirtualBox.

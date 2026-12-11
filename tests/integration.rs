@@ -1046,36 +1046,37 @@ fn band_rms_energy(samples: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -> f
 }
 
 #[test]
-fn test_idle_spectrum_matches_recorded_drive_families() {
-    // Relative band powers in dB from the idle reference excerpts listed in
-    // docs/acoustics.md. The WD 5400 preset uses the Toshiba 5400 RPM reference.
-    let measured = [
-        [-0.3, -35.0, -17.4, -22.4, -16.4, -18.0],
-        [-0.2, -17.2, -20.3, -20.2, -22.0, -31.3],
-        [-7.6, -25.8, -1.5, -13.6, -14.3, -15.1],
-        [-0.4, -20.2, -15.1, -14.8, -19.6, -35.7],
-    ];
-    let edges = [60.0, 250.0, 700.0, 1600.0, 3200.0, 6000.0, 10000.0];
-    for (preset, target_db) in PRESETS.iter().zip(measured) {
-        let sr = 48_000.0;
+fn test_closed_case_spindle_and_seek_balance() {
+    // In both Antec tower recordings the low case modes carry most seek energy.
+    // The model excludes the test systems' continuous cooling fans.
+    let sr = 48_000.0;
+    for preset in PRESETS {
         let mut synth = HddSynth::new(sr, preset.acoustic, 0.85, 0.70);
         synth.apply_event(MechanicalEvent::SpinUp { target_rpm: preset.rpm, duration_secs: 0.25 });
         for _ in 0..24_000 {
             synth.next_sample();
         }
-        let mut power = [0.0; 6];
-        for _ in 0..4 {
-            let samples: Vec<_> = (0..2048).map(|_| synth.next_sample()).collect();
-            assert!(samples.iter().all(|s| s.is_finite() && s.abs() < 1.0));
-            for (i, band) in edges.windows(2).enumerate() {
-                power[i] += band_rms_energy(&samples, sr, band[0], band[1]).powi(2);
-            }
-        }
-        let sum: f32 = power.iter().sum();
-        let distance = (0.5 * power.iter().zip(target_db).map(|(actual, db)| {
-            ((actual / sum).sqrt() - 10_f32.powf(db / 20.0)).powi(2)
-        }).sum::<f32>()).sqrt();
-        assert!(distance < 0.18, "{} idle band distance {distance}", preset.id);
+        let idle: Vec<_> = (0..2048).map(|_| synth.next_sample()).collect();
+        let low = band_rms_energy(&idle, sr, 50.0, 350.0);
+        assert!(low > 0.001, "{} missing spindle hum", preset.id);
+        assert!(band_rms_energy(&idle, sr, 1600.0, 10000.0) < low * 0.02,
+                "{} audible idle hiss", preset.id);
+
+        // Isolate the enclosure response to a full-stroke actuator event. Place
+        // the onset inside the Hann window so it contributes to the spectrum.
+        let mut strike = HddSynth::new(sr, preset.acoustic, 1.0, 0.0);
+        let mut samples = vec![0.0; 640];
+        strike.apply_event(MechanicalEvent::Seek {
+            distance_cylinders: 12000, distance_fraction: 0.85,
+            duration_ms: 16.5, velocity_norm: 0.96,
+        });
+        samples.extend((640..2048).map(|_| strike.next_sample()));
+        let panel = band_rms_energy(&samples, sr, 70.0, 350.0);
+        let detail = band_rms_energy(&samples, sr, 350.0, 1400.0);
+        assert!(panel > 0.003 && detail > panel * 0.025 && detail < panel * 0.55,
+                "{} case modes or seek texture missing: {panel}, {detail}", preset.id);
+        assert!(band_rms_energy(&samples, sr, 2800.0, 6000.0) < panel * 0.13,
+                "{} excessive close-mic attack", preset.id);
     }
 }
 

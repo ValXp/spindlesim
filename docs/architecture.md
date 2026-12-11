@@ -46,9 +46,9 @@ Because a real IDE drive has a single actuator arm, the iSCSI server holds the `
 
 ## 3. Real-Time Audio Synthesizer
 
-`HddSynth` receives mechanical events over a non-blocking channel. The same generator runs inside the speaker callback and WAV renderers. Shaft tones track RPM through startup and coast. The stationary bearing band and rotating air floor gain energy as the platters accelerate. Both couple into the modeled enclosure, which also rings during a seek.
+`HddSynth` receives mechanical events over a non-blocking channel. The same generator runs inside the speaker callback and WAV renderers. Shaft tones track RPM through startup and coast. The mounted motor drives the low panel modes. A small airborne path has a 1.1 kHz low-pass filter, and the output passes through a DC blocker and soft limiter.
 
-A seek excites up to two voices in a 32-voice pool. The actuator accelerates and then brakes with an opposite force near the end of its travel. Seek distance and velocity set the forces, timing and decay. A park excites a retract impact followed by a latch about 18 ms later. The head moves to the inner landing zone as the coast begins. The output passes through a two-pole enclosure filter (6.1 kHz on the direct path), a DC blocker and a soft limiter.
+A seek excites up to two short force pulses in a 32-voice pool. The actuator accelerates and then brakes with an opposite force near the end of its travel. Seek distance and velocity set their strength and timing. A park excites the case with a retract, latch and small rebound. The head moves to the inner landing zone as the coast begins.
 
 The [acoustic reference notes](acoustics.md) give the measured frequencies, comparison method and audible differences between the three audition sets.
 
