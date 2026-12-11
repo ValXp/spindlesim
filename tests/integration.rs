@@ -1047,36 +1047,50 @@ fn band_rms_energy(samples: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -> f
 
 #[test]
 fn test_closed_case_spindle_and_seek_balance() {
-    // In both Antec tower recordings the low case modes carry most seek energy.
-    // The model excludes the test systems' continuous cooling fans.
+    // Verify harmonic-rich, hiss-free spindle motors and crisp, dry actuator seek clicks.
     let sr = 48_000.0;
     for preset in PRESETS {
         let mut synth = HddSynth::new(sr, preset.acoustic, 0.85, 0.70);
-        synth.apply_event(MechanicalEvent::SpinUp { target_rpm: preset.rpm, duration_secs: 0.25 });
+        synth.apply_event(MechanicalEvent::SpinUp {
+            target_rpm: preset.rpm,
+            duration_secs: 0.25,
+        });
         for _ in 0..24_000 {
             synth.next_sample();
         }
-        let idle: Vec<_> = (0..2048).map(|_| synth.next_sample()).collect();
+        let idle: Vec<_> = (0..4096).map(|_| synth.next_sample()).collect();
         let low = band_rms_energy(&idle, sr, 50.0, 350.0);
-        assert!(low > 0.001, "{} missing spindle hum", preset.id);
-        assert!(band_rms_energy(&idle, sr, 1600.0, 10000.0) < low * 0.02,
-                "{} audible idle hiss", preset.id);
+        let harmonics = band_rms_energy(&idle, sr, 500.0, 4500.0);
+        let hf_hiss = band_rms_energy(&idle, sr, 6500.0, 11500.0);
+        assert!(low > 0.001, "{} missing spindle fundamental", preset.id);
+        assert!(
+            harmonics > low * 0.25,
+            "{} missing rich spindle motor harmonics: low={low}, harmonics={harmonics}",
+            preset.id
+        );
+        assert!(
+            hf_hiss < harmonics * 0.15,
+            "{} excessive high-frequency idle hiss: harmonics={harmonics}, hf_hiss={hf_hiss}",
+            preset.id
+        );
 
-        // Isolate the enclosure response to a full-stroke actuator event. Place
-        // the onset inside the Hann window so it contributes to the spectrum.
+        // Isolate a full-stroke actuator seek transient inside the Hann window.
         let mut strike = HddSynth::new(sr, preset.acoustic, 1.0, 0.0);
         let mut samples = vec![0.0; 640];
         strike.apply_event(MechanicalEvent::Seek {
-            distance_cylinders: 12000, distance_fraction: 0.85,
-            duration_ms: 16.5, velocity_norm: 0.96,
+            distance_cylinders: 12000,
+            distance_fraction: 0.85,
+            duration_ms: 16.5,
+            velocity_norm: 0.96,
         });
         samples.extend((640..2048).map(|_| strike.next_sample()));
-        let panel = band_rms_energy(&samples, sr, 70.0, 350.0);
-        let detail = band_rms_energy(&samples, sr, 350.0, 1400.0);
-        assert!(panel > 0.003 && detail > panel * 0.025 && detail < panel * 0.55,
-                "{} case modes or seek texture missing: {panel}, {detail}", preset.id);
-        assert!(band_rms_energy(&samples, sr, 2800.0, 6000.0) < panel * 0.13,
-                "{} excessive close-mic attack", preset.id);
+        let body = band_rms_energy(&samples, sr, 70.0, 550.0);
+        let click = band_rms_energy(&samples, sr, 1000.0, 5500.0);
+        assert!(
+            body > 0.003 && click > body * 0.20,
+            "{} missing chassis body or crisp seek click: body={body}, click={click}",
+            preset.id
+        );
     }
 }
 

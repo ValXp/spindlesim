@@ -44,6 +44,126 @@ impl FastRng {
     }
 }
 
+/// Zero-delay-feedback (Cytomic TPT) 2-pole state-variable filter.
+///
+/// Unconditionally stable across all frequencies up to Nyquist and all Q values,
+/// used for the stamped-steel drive-cage / chassis modal bank and enclosure LPF
+/// on crisp voice-coil actuator seek clicks.
+struct TptSvf {
+    ic1eq: f32,
+    ic2eq: f32,
+}
+
+impl TptSvf {
+    fn new() -> Self {
+        Self {
+            ic1eq: 0.0,
+            ic2eq: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process_lp_bp(&mut self, input: f32, freq_hz: f32, q: f32, sample_rate: f32) -> (f32, f32) {
+        let fc = freq_hz.clamp(20.0, sample_rate * 0.45);
+        let g = (PI * fc / sample_rate).tan();
+        let k = 1.0 / q.max(0.5);
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let v3 = input - self.ic2eq;
+        let v1 = a1 * self.ic1eq + a2 * v3;
+        let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
+        self.ic1eq = 2.0 * v1 - self.ic1eq;
+        self.ic2eq = 2.0 * v2 - self.ic2eq;
+        (v2, v1 * k)
+    }
+
+    #[inline]
+    fn process_bandpass(&mut self, input: f32, freq_hz: f32, q: f32, sample_rate: f32) -> f32 {
+        self.process_lp_bp(input, freq_hz, q, sample_rate).1
+    }
+
+    #[inline]
+    fn process_lowpass(&mut self, input: f32, freq_hz: f32, q: f32, sample_rate: f32) -> f32 {
+        self.process_lp_bp(input, freq_hz, q, sample_rate).0
+    }
+}
+
+/// 2000s stamped-steel 3.5" drive-cage and ATX PC chassis modal resonance bank
+/// coupled to actuator recoil impulses.
+struct ChassisResonatorBank {
+    panel_mode: TptSvf,
+    cage_mode: TptSvf,
+    mount_mode: TptSvf,
+    ring_mode: TptSvf,
+}
+
+impl ChassisResonatorBank {
+    fn new() -> Self {
+        Self {
+            panel_mode: TptSvf::new(),
+            cage_mode: TptSvf::new(),
+            mount_mode: TptSvf::new(),
+            ring_mode: TptSvf::new(),
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, body_excitation: f32, ring_excitation: f32, sample_rate: f32) -> f32 {
+        let m_panel = self
+            .panel_mode
+            .process_bandpass(body_excitation, 198.0, 4.6, sample_rate);
+        let m_cage = self
+            .cage_mode
+            .process_bandpass(body_excitation, 360.0, 5.4, sample_rate);
+        let m_mount = self
+            .mount_mode
+            .process_bandpass(body_excitation, 628.0, 6.2, sample_rate);
+        let m_ring = self
+            .ring_mode
+            .process_bandpass(ring_excitation, 1324.0, 7.5, sample_rate);
+        0.44 * m_panel + 0.38 * m_cage + 0.28 * m_mount + 0.26 * m_ring
+    }
+}
+
+/// Crisp, dry voice-coil actuator recoil/braking transient voice (calibrated from v1).
+#[derive(Clone, Copy)]
+struct TransientVoice {
+    active: bool,
+    delay_samples: u32,
+    age_samples: u32,
+    total_samples: u32,
+    amp: f32,
+    body_hz: f32,
+    click_hz: f32,
+    body_decay: f32,
+    click_decay: f32,
+    noise_mix: f32,
+    cage_drive: f32,
+    ring_drive: f32,
+    phase_body: f32,
+    phase_click: f32,
+}
+
+impl TransientVoice {
+    const EMPTY: Self = Self {
+        active: false,
+        delay_samples: 0,
+        age_samples: 0,
+        total_samples: 0,
+        amp: 0.0,
+        body_hz: 410.0,
+        click_hz: 3650.0,
+        body_decay: 180.0,
+        click_decay: 410.0,
+        noise_mix: 0.4,
+        cage_drive: 0.6,
+        ring_drive: 0.15,
+        phase_body: 0.0,
+        phase_click: 0.0,
+    };
+}
+
 /// First-order DC blocker (~22 Hz highpass) to keep output centered without coloring low-end.
 struct DcBlocker {
     prev_in: f32,
@@ -101,16 +221,9 @@ enum SpindlePlayback {
 }
 
 #[derive(Clone, Copy)]
-enum VoiceKind {
-    Seek(usize),
-    HeadPark,
-}
-
-#[derive(Clone, Copy)]
 struct SampleVoice {
     active: bool,
     bank_id: SampleBankId,
-    kind: VoiceKind,
     delay_samples: u32,
     pos: f64,
     rate: f64,
@@ -121,7 +234,6 @@ impl SampleVoice {
     const EMPTY: Self = Self {
         active: false,
         bank_id: SampleBankId::BankA,
-        kind: VoiceKind::Seek(0),
         delay_samples: 0,
         pos: 0.0,
         rate: 1.0,
@@ -129,17 +241,22 @@ impl SampleVoice {
     };
 }
 
-const MAX_VOICES: usize = 12;
+const MAX_SAMPLE_VOICES: usize = 6;
+const MAX_SEEK_VOICES: usize = 32;
 
-/// Real-sample-driven hard-drive sound engine (no I/O, real-time safe).
+/// Hybrid real-sample + crisp-actuator hard-drive sound engine (no I/O, real-time safe).
 ///
-/// Plays embedded real recorded closed-case hard drive samples (spin-up,
-/// seamlessly crossfaded steady idle hum, spin-down coast, multi-slice
-/// mechanical seeks with organic pitch/velocity/timing variation, and real
-/// mechanical head-park) driven dynamically by live disk I/O events.
+/// Combines:
+/// - Embedded real recorded hard drive spindle samples (harmonic-rich spin-up,
+///   seamlessly crossfaded steady idle, and smooth spin-down coast)
+/// - Crisp, dry voice-coil actuator recoil/braking seek clicks coupled into a
+///   2000s stamped-steel drive-cage / ATX chassis modal resonator bank
+/// - Real recorded mechanical head-park retract/latch samples
 pub struct HddSynth {
     sample_rate: f32,
     profile: AcousticProfile,
+    cur_chassis_coupling: f32,
+    cur_cage_ring_gain: f32,
     bank_id: SampleBankId,
     prev_bank_id: SampleBankId,
     bank_xfade_rem: u32,
@@ -151,8 +268,11 @@ pub struct HddSynth {
     playback: SpindlePlayback,
     idle_loop_pos: f64,
     prev_idle_loop_pos: f64,
-    voices: [SampleVoice; MAX_VOICES],
-    last_seek_slice: usize,
+    sample_voices: [SampleVoice; MAX_SAMPLE_VOICES],
+    seek_voices: [TransientVoice; MAX_SEEK_VOICES],
+    next_seek_voice: usize,
+    chassis: ChassisResonatorBank,
+    enclosure_lpf: TptSvf,
     dc_blocker: DcBlocker,
     rng: FastRng,
 }
@@ -170,6 +290,8 @@ impl HddSynth {
         Self {
             sample_rate: sr,
             profile,
+            cur_chassis_coupling: profile.chassis_coupling,
+            cur_cage_ring_gain: profile.cage_ring_gain,
             bank_id: profile.sample_bank,
             prev_bank_id: profile.sample_bank,
             bank_xfade_rem: 0,
@@ -181,10 +303,13 @@ impl HddSynth {
             playback: SpindlePlayback::Stopped,
             idle_loop_pos: 0.0,
             prev_idle_loop_pos: 0.0,
-            voices: [SampleVoice::EMPTY; MAX_VOICES],
-            last_seek_slice: usize::MAX,
+            sample_voices: [SampleVoice::EMPTY; MAX_SAMPLE_VOICES],
+            seek_voices: [TransientVoice::EMPTY; MAX_SEEK_VOICES],
+            next_seek_voice: 0,
+            chassis: ChassisResonatorBank::new(),
+            enclosure_lpf: TptSvf::new(),
             dc_blocker: DcBlocker::new(sr),
-            rng: FastRng::new(0x5A17_9C3D),
+            rng: FastRng::new(0x5A17_C0DE),
         }
     }
 
@@ -235,9 +360,9 @@ impl HddSynth {
                 let rate =
                     (bank.spin_down.len() as f64 / total_out_samples.max(1.0)).clamp(0.15, 32.0);
                 let xfade = ((self.sample_rate * 0.030) as u32).max(1);
-                // Cancel any pending delayed seek voices during shutdown.
-                for v in &mut self.voices {
-                    if v.active && v.delay_samples > 0 && matches!(v.kind, VoiceKind::Seek(_)) {
+                // Cancel any pending delayed seek clicks during shutdown.
+                for v in &mut self.seek_voices {
+                    if v.active && v.delay_samples > 0 {
                         v.active = false;
                     }
                 }
@@ -302,17 +427,13 @@ impl HddSynth {
         }
     }
 
-    fn allocate_voice(&mut self) -> usize {
-        if let Some(idx) = self.voices.iter().position(|v| !v.active) {
+    fn allocate_sample_voice(&mut self) -> usize {
+        if let Some(idx) = self.sample_voices.iter().position(|v| !v.active) {
             return idx;
         }
-        // Steal the oldest active seek voice (prefer preserving HeadPark).
         let mut best_idx = 0;
         let mut best_pos = -1.0_f64;
-        for (i, v) in self.voices.iter().enumerate() {
-            if matches!(v.kind, VoiceKind::HeadPark) {
-                continue;
-            }
+        for (i, v) in self.sample_voices.iter().enumerate() {
             if v.pos > best_pos {
                 best_pos = v.pos;
                 best_idx = i;
@@ -321,84 +442,65 @@ impl HddSynth {
         best_idx
     }
 
-    fn pick_seek_slice(&mut self, start: usize, end: usize) -> usize {
-        let span = (end - start).max(1);
-        let mut choice = start + (self.rng.next_u32() as usize % span);
-        if span > 1 && choice == self.last_seek_slice {
-            choice = start + ((choice - start + 1) % span);
-        }
-        self.last_seek_slice = choice;
-        choice
+    fn spawn_seek_voice(&mut self, voice: TransientVoice) {
+        self.seek_voices[self.next_seek_voice] = voice;
+        self.next_seek_voice = (self.next_seek_voice + 1) % self.seek_voices.len();
     }
 
     fn trigger_seek(&mut self, distance_fraction: f32, duration_ms: f32, velocity_norm: f32) {
-        let bank = get_bank(self.bank_id);
-        let n_slices = bank.seeks.len();
-        if n_slices == 0 {
-            return;
-        }
-
+        let jitter = 1.0 + self.rng.next_bipolar() * 0.06;
         let dist = distance_fraction.clamp(0.0, 1.0);
-        let vel = velocity_norm.clamp(0.0, 1.0);
+        let vel = velocity_norm.clamp(0.1, 1.0);
+        let damp = self.profile.seek_damping;
 
-        // Select natural real-recording energy tier: short ticks, medium seeks, heavy full-stroke knocks.
-        let (tier_lo, tier_hi) = if dist < 0.06 {
-            (0, (n_slices / 3).max(1))
-        } else if dist < 0.42 {
-            (n_slices / 3, ((n_slices * 2) / 3).max(n_slices / 3 + 1))
-        } else {
-            ((n_slices * 2) / 3, n_slices)
-        };
-        let slice_idx = self.pick_seek_slice(tier_lo, tier_hi);
+        // Short seeks produce crisp light ticks; long seeks produce heavy recoil
+        // impulses that drive the stamped-steel drive cage and chassis modes.
+        let dist_root = dist.sqrt();
+        let body_scale = 1.01 - 0.06 * dist_root;
+        let click_scale = 1.02 - 0.04 * dist_root;
+        let base_amp = (0.34 + 0.49 * vel) * self.profile.seek_gain;
+        let cage_drive = 0.50 + 0.65 * dist_root;
+        let ring_drive = 0.12 + 0.58 * vel * (0.4 + 0.6 * dist_root);
 
-        // Count active seek voices for smooth dynamic density control during fast random I/O.
-        let active_seeks = self
-            .voices
-            .iter()
-            .filter(|v| v.active && matches!(v.kind, VoiceKind::Seek(_)))
-            .count();
-        let density_scale = 1.0 / (1.0 + 0.16 * active_seeks as f32);
-
-        // Natural gain progression from light track-to-track ticks to heavy full-stroke knocks.
-        let profile_scale = (self.profile.seek_gain / 0.72).clamp(0.65, 1.25);
-        let base_gain = (0.34 + 0.48 * dist.powf(0.45) + 0.18 * vel) * profile_scale;
-        let micro_gain = 1.0 + 0.08 * self.rng.next_bipolar();
-        let gain = (base_gain * micro_gain * density_scale).clamp(0.18, 1.05);
-
-        // Subtle organic pitch/rate variation (±6%, slightly deeper on full-stroke seeks).
-        let base_rate = (bank.sample_rate as f64) / (self.sample_rate as f64);
-        let dist_pitch = 1.03 - 0.07 * dist as f64;
-        let pitch_jitter = 1.0 + 0.055 * (self.rng.next_bipolar() as f64);
-        let rate = (base_rate * dist_pitch * pitch_jitter).clamp(0.1, 4.0);
-
-        let slot = self.allocate_voice();
-        self.voices[slot] = SampleVoice {
+        // Acceleration recoil impulse (start of seek).
+        let accel_dur = (0.008 + 0.018 * dist_root) * self.sample_rate;
+        self.spawn_seek_voice(TransientVoice {
             active: true,
-            bank_id: self.bank_id,
-            kind: VoiceKind::Seek(slice_idx),
             delay_samples: 0,
-            pos: 0.0,
-            rate,
-            gain,
-        };
+            age_samples: 0,
+            total_samples: accel_dur as u32,
+            amp: base_amp,
+            body_hz: self.profile.seek_body_hz * body_scale * jitter,
+            click_hz: self.profile.seek_click_hz * click_scale * jitter,
+            body_decay: (190.0 - 95.0 * dist_root) * damp,
+            click_decay: (410.0 - 120.0 * dist_root) * damp,
+            noise_mix: 0.28 + 0.24 * vel,
+            cage_drive,
+            ring_drive,
+            phase_body: 0.0,
+            phase_click: 0.0,
+        });
 
-        // Long seeks have a distinct second mechanical braking/settling knock at the target cylinder.
-        if dist >= 0.40 && duration_ms >= 9.0 {
-            let brake_delay_s = (duration_ms.clamp(9.0, 22.0) * 0.56) / 1000.0;
-            let brake_delay = (brake_delay_s * self.sample_rate).round() as u32;
-            let brake_slice = self.pick_seek_slice(0, ((n_slices * 2) / 3).max(1));
-            let brake_rate =
-                (base_rate * (0.98 + 0.05 * self.rng.next_bipolar() as f64)).clamp(0.1, 4.0);
-            let brake_slot = self.allocate_voice();
-            self.voices[brake_slot] = SampleVoice {
+        // Deceleration / braking settle clack for seeks longer than a single track.
+        if duration_ms > 2.2 {
+            let brake_delay_secs = (duration_ms * 0.00072).clamp(0.0015, 0.020);
+            let brake_dur = (0.010 + 0.022 * dist_root) * self.sample_rate;
+            self.spawn_seek_voice(TransientVoice {
                 active: true,
-                bank_id: self.bank_id,
-                kind: VoiceKind::Seek(brake_slice),
-                delay_samples: brake_delay,
-                pos: 0.0,
-                rate: brake_rate,
-                gain: gain * 0.40,
-            };
+                delay_samples: (brake_delay_secs * self.sample_rate) as u32,
+                age_samples: 0,
+                total_samples: brake_dur as u32,
+                amp: -base_amp * (0.70 + 0.26 * dist_root),
+                body_hz: self.profile.seek_body_hz * body_scale * jitter,
+                click_hz: self.profile.seek_click_hz * click_scale * jitter,
+                body_decay: (155.0 - 70.0 * dist_root) * damp,
+                click_decay: (440.0 - 150.0 * dist_root) * damp,
+                noise_mix: 0.25 + 0.20 * vel,
+                cage_drive: cage_drive * 1.12,
+                ring_drive: ring_drive * 1.18,
+                phase_body: 0.0,
+                phase_click: 0.0,
+            });
         }
     }
 
@@ -409,11 +511,10 @@ impl HddSynth {
         }
         let base_rate = (bank.sample_rate as f64) / (self.sample_rate as f64);
         let rate = (base_rate * (1.0 + 0.025 * self.rng.next_bipolar() as f64)).clamp(0.1, 4.0);
-        let slot = self.allocate_voice();
-        self.voices[slot] = SampleVoice {
+        let slot = self.allocate_sample_voice();
+        self.sample_voices[slot] = SampleVoice {
             active: true,
             bank_id: self.bank_id,
-            kind: VoiceKind::HeadPark,
             delay_samples: 0,
             pos: 0.0,
             rate,
@@ -555,9 +656,75 @@ impl HddSynth {
             }
         };
 
-        // 3. Render active polyphonic real mechanical seek & head-park voices.
-        let mut transient_sum = 0.0_f32;
-        for v in &mut self.voices {
+        // Smoothly slew chassis coupling parameters on live preset switches (~40 ms).
+        let smooth_alpha = (dt / 0.04).min(1.0);
+        self.cur_chassis_coupling +=
+            (self.profile.chassis_coupling - self.cur_chassis_coupling) * smooth_alpha;
+        self.cur_cage_ring_gain +=
+            (self.profile.cage_ring_gain - self.cur_cage_ring_gain) * smooth_alpha;
+
+        // 3. Render crisp voice-coil actuator recoil/braking seek clicks (v1 calibrated model).
+        let mut seek_direct = 0.0_f32;
+        let mut chassis_body_exc = 0.0_f32;
+        let mut chassis_ring_exc = 0.0_f32;
+        let mut any_seek_active = false;
+        for v in &mut self.seek_voices {
+            if !v.active {
+                continue;
+            }
+            if v.delay_samples > 0 {
+                v.delay_samples -= 1;
+                continue;
+            }
+            if v.age_samples >= v.total_samples {
+                v.active = false;
+                continue;
+            }
+            any_seek_active = true;
+
+            let t = v.age_samples as f32 * dt;
+            let env_body = (-t * v.body_decay).exp();
+            let env_click = (-t * v.click_decay).exp();
+            let env_attack = (-t * (v.click_decay * 1.45)).exp();
+
+            let inst_body_hz = v.body_hz * (1.0 + 0.18 * (-t * 240.0).exp());
+            v.phase_body = (v.phase_body + TAU * inst_body_hz * dt) % TAU;
+            v.phase_click = (v.phase_click + TAU * v.click_hz * dt) % TAU;
+
+            let rise = 1.0 - (-t * (v.click_decay * 12.0).min(4800.0)).exp();
+            let force =
+                v.amp * ((v.total_samples - v.age_samples) as f32 * dt / 0.002).min(1.0);
+            let body_tone = v.phase_body.sin() * env_body * rise;
+            let click_tone = (v.phase_click.sin()
+                + 0.30 * (TAU * v.click_hz * 1.49 * t).sin())
+                * env_click
+                * rise;
+            let impact_noise = self.rng.next_bipolar() * env_attack * v.noise_mix;
+
+            seek_direct +=
+                force * (0.14 * body_tone + 0.56 * click_tone + 0.52 * impact_noise * rise);
+            chassis_body_exc += force
+                * (0.68 * body_tone + 0.36 * impact_noise)
+                * v.cage_drive
+                * self.cur_chassis_coupling;
+            chassis_ring_exc += force
+                * (0.52 * click_tone + 0.42 * impact_noise)
+                * v.ring_drive
+                * self.cur_cage_ring_gain;
+
+            v.age_samples += 1;
+        }
+        let chassis_out =
+            self.chassis
+                .process(chassis_body_exc, chassis_ring_exc, self.sample_rate);
+        let seek_filtered =
+            self.enclosure_lpf
+                .process_lowpass(seek_direct, 6100.0, 0.707, self.sample_rate);
+        let seek_sum = seek_filtered + chassis_out;
+
+        // 4. Render active real mechanical head-park sample voices.
+        let mut park_sum = 0.0_f32;
+        for v in &mut self.sample_voices {
             if !v.active {
                 continue;
             }
@@ -566,31 +733,26 @@ impl HddSynth {
                 continue;
             }
             let bank = get_bank(v.bank_id);
-            let buf: &[f32] = match v.kind {
-                VoiceKind::Seek(idx) => {
-                    if idx < bank.seeks.len() {
-                        &bank.seeks[idx]
-                    } else {
-                        &[]
-                    }
-                }
-                VoiceKind::HeadPark => &bank.head_park,
-            };
+            let buf = &bank.head_park;
             if v.pos >= buf.len() as f64 {
                 v.active = false;
                 continue;
             }
-            transient_sum += sample_linear(buf, v.pos) * v.gain;
+            park_sum += sample_linear(buf, v.pos) * v.gain;
             v.pos += v.rate;
             if v.pos >= buf.len() as f64 {
                 v.active = false;
             }
         }
 
-        // 4. Mix spindle + transients, block DC, and apply gentle soft ceiling to prevent clipping.
-        let raw = spindle_sample * self.spindle_volume + transient_sum;
-        if raw == 0.0 && matches!(self.playback, SpindlePlayback::Stopped) {
-            let blocked = self.dc_blocker.process(0.0);
+        // 5. Mix spindle + crisp seeks + head-park, block DC, and apply gentle soft ceiling.
+        let raw = spindle_sample * self.spindle_volume + seek_sum + park_sum;
+        if !any_seek_active
+            && park_sum == 0.0
+            && spindle_sample == 0.0
+            && matches!(self.playback, SpindlePlayback::Stopped)
+        {
+            let blocked = self.dc_blocker.process(raw);
             if blocked.abs() < 1e-6 {
                 return 0.0;
             }

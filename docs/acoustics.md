@@ -1,17 +1,16 @@
 # A desktop drive heard from the desk
 
-The listening position is above a closed heavy steel PC tower standing on the floor. Rather than synthesizing oscillators or noise, `spindlesim` drives embedded real hard drive recordings dynamically from the live disk physics engine:
+The listening position is near a closed steel PC tower. `spindlesim` drives a hybrid real-sample and physical-transient engine directly from live disk I/O:
 
-- **Real recorded spindle spin-up, seamless crossfaded idle loop, and spin-down coast.**
-- **16 real recorded mechanical seek slices per bank** (idle-subtracted so rapid seeks never stack or flange idle hum), selected dynamically by seek distance/velocity with non-repeating round-robin, organic pitch/gain micro-variation, and secondary braking transients on full-stroke seeks.
-- **Real mechanical head-park retract/latch** on SCSI stop and clean shutdown.
-- **Closed heavy steel PC tower acoustic shaping** calibrated against real floor-standing steel tower recordings (Antec SLK3000B and P180), removing close-mic air hiss while preserving structure-borne 130–190 Hz steel panel thump and drive-bay knocks.
+- **Real recorded spindle spin-up, seamless crossfaded idle loop, and spin-down coast**, processed with tonal/harmonic-preserving STFT broadband hiss suppression so the real sweeping metallic spindle harmonics (500 Hz–5 kHz) sing clearly without close-mic rushing air hiss.
+- **Crisp, dry voice-coil actuator recoil/braking seek clicks** coupled into a 2000s stamped-steel drive-cage and ATX chassis modal resonator bank (198 Hz panel, 360 Hz cage, 628 Hz mount, 1324 Hz ring) with a 6.1 kHz enclosure rolloff.
+- **Real mechanical head-park retract/latch** on SCSI stop and clean shutdown, shaped to match the brighter harmonic motor and crisp seek clicks without synthetic blips.
 
 | Audition | Simulator preset | Character |
 | --- | --- | --- |
-| A | `quantum-fireball` | Classic stamped-steel ATX tower (Seagate ST314220A). Warm low hum, crisp muffled knocks, and organic random-read chatter. |
-| B | `maxtor-diamondmax` | Heavy sound-damped steel tower (WD 7200 RPM + damped seeks). Quietest, smoothest motor hum with softer, tighter knocks and subdued park. |
-| C | `ibm-deskstar-75gxp` | Resonant floor-standing steel tower (IBM DJNA-371350). Classic Deskstar spin-up, heavier low-panel thump, and denser mechanical chatter. |
+| A | `quantum-fireball` | Classic stamped-steel ATX tower (Seagate ST314220A motor bank). Rich metallic 7200 RPM harmonics and crisp, dry 3650 Hz seek clicks. |
+| B | `maxtor-diamondmax` | Smooth closed steel tower (WD 7200 RPM motor bank). Smoother turbine-like harmonic whine with tighter 2600 Hz seek clicks. |
+| C | `ibm-deskstar-75gxp` | Resonant floor-standing steel tower (IBM DJNA-371350 motor bank). Iconic singing Deskstar harmonic chorus with punchy 2350 Hz chatter. |
 
 The fourth preset (`wd-caviar`, 5400 RPM) uses Bank B played back at its physical `5400 / 7200` speed ratio.
 
