@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 
-use spindlesim::audio::{render_demo_wav, LiveAudio};
+use spindlesim::audio::{render_timed_demo_wav, LiveAudio};
 use spindlesim::control::{
     send_control_command, ControlServer, InteractiveController, DEFAULT_CONTROL_ADDR,
 };
@@ -55,7 +55,7 @@ enum Command {
 #[command(
     name = "spindlesim",
     version,
-    about = "Mechanically accurate 2000-era IDE hard drive simulator with local iSCSI target and real-time synthesized speaker audio"
+    about = "Mechanically accurate 2000-era IDE hard drive simulator with local iSCSI target and real-time sampled drive audio"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -113,7 +113,7 @@ struct Cli {
     #[arg(long)]
     no_audio: bool,
 
-    /// Record live synthesized audio to a 16-bit PCM WAV file (or render a demo sequence with --demo-wav).
+    /// Save live drive audio to a 16-bit PCM WAV file (or render a demo sequence with --demo-wav).
     #[arg(long)]
     wav_out: Option<PathBuf>,
 
@@ -165,6 +165,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    println!("Sound source: {} (recorded)", preset.acoustic.source());
     let rpm = cli.rpm.unwrap_or(preset.rpm);
     if rpm <= 0.0 || !rpm.is_finite() {
         eprintln!("Invalid --rpm value: must be a positive finite number.");
@@ -176,7 +177,15 @@ fn main() -> ExitCode {
             eprintln!("--demo-wav requires --wav-out <path>");
             return ExitCode::FAILURE;
         };
-        match render_demo_wav(out_path, preset.acoustic, rpm, cli.volume, cli.spindle_volume) {
+        match render_timed_demo_wav(
+            out_path,
+            preset.acoustic,
+            rpm,
+            cli.volume,
+            cli.spindle_volume,
+            preset.spin_up_secs,
+            preset.spin_down_secs,
+        ) {
             Ok(summary) => {
                 println!(
                     "Rendered acoustic demo for {} ({} RPM) to {}",
@@ -332,7 +341,7 @@ fn main() -> ExitCode {
             "  Keys:       [1-4] switch drive preset live | [t] toggle Host SSD turbo | [p/?] show active preset"
         );
     }
-    println!("Ready. Press Ctrl+C to spin down and exit.");
+    println!("Ready. Press Ctrl+C to sync and exit.");
 
     let run_res = if cli.viz {
         let telemetry = engine
@@ -370,23 +379,14 @@ fn main() -> ExitCode {
         ctrl.join();
     }
 
-    // Clean shutdown: spin down spindle, park heads, sync disk, flush WAV.
-    let mut coast_remaining = 0.0;
+    // Application exit ends playback, even mid-coast. A guest START STOP
+    // UNIT still drives the entire simulated power-off while we are running.
     if let Ok(mut eng) = engine.lock() {
-        eng.spin_down_now();
-        if let spindlesim::physics::SpindleState::SpinningDown {
-            started_at_secs, duration_secs,
-        } = eng.physics.spindle_state {
-            coast_remaining = (started_at_secs + duration_secs - eng.physics.now_secs()).max(0.0);
-        }
         let _ = eng.disk.sync();
         println!(
-            "\nSpinning down... stats: reads={}, writes={}, cache_hits={}, simulated_io={:.1}ms",
+            "\nExiting... stats: reads={}, writes={}, cache_hits={}, simulated_io={:.1}ms",
             eng.stats.reads, eng.stats.writes, eng.stats.cache_hits, eng.stats.total_simulated_ms
         );
-    }
-    if coast_remaining > 0.0 && (!cli.no_audio || cli.wav_out.is_some()) {
-        std::thread::sleep(std::time::Duration::from_secs_f64(coast_remaining + 0.1));
     }
     audio.stop_and_flush();
 

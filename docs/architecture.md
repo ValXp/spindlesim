@@ -44,13 +44,13 @@ Every physical media access computes four independent time components:
 
 Because a real IDE drive has a single actuator arm, the iSCSI server holds the `DriveEngine` lock for the simulated mechanical delay (`TCP_NODELAY` enabled) before returning the SCSI response, so concurrent OS I/O serializes realistically.
 
-## 3. Real-Time Audio Synthesizer
+## 3. Recorded audio
 
-`HddSynth` receives mechanical events over a non-blocking channel. The same generator runs inside the speaker callback and WAV renderers. Shaft tones track RPM through startup and coast. The mounted motor drives the low panel modes. A small airborne path has a 1.1 kHz low-pass filter, and the output passes through a DC blocker and soft limiter.
+The preset selects a recording in `samples.rs`. All four banks decode once before playback so a live switch needs no allocation or file access. `HddSynth` in `synth.rs` plays motor samples at the output rate. Its idle position follows RPM and it crossfades between motors over 160 ms. The head uses the new recording as soon as the preset changes.
 
-A seek excites up to two short force pulses in a 32-voice pool. The actuator accelerates and then brakes with an opposite force near the end of its travel. Seek distance and velocity set their strength and timing. A park excites the case with a retract, latch and small rebound. The head moves to the inner landing zone as the coast begins.
+A nonblocking channel carries timestamped mechanical events. Speaker callbacks place strokes inside the audio buffer according to their arrival times. Each seek plays one of 16 short impacts chosen by duration, with gain based on speed and distance. Several strikes can ring at once. The head and latch have independent playback positions and the spindle gain affects only the motor. A DC blocker and soft limiter follow the mix.
 
-The [acoustic reference notes](acoustics.md) give the measured frequencies, comparison method and audible differences between the three audition sets.
+The [listening notes](acoustics.md) cover source models, processing and limitations.
 
 ## 4. Live Preset Switching (`control.rs`)
 
@@ -58,4 +58,4 @@ The [acoustic reference notes](acoustics.md) give the measured frequencies, comp
 
 - **Control socket (`127.0.0.1:3261` default)** handles single-line `STATUS`, `LIST`, and `SWITCH <preset>` commands for background or multi-terminal control (`spindlesim switch <preset>` / `spindlesim status`).
 - **Interactive TTY listener** activates automatically only when `stdin` is a foreground terminal (skipping background/redirected runs), mapping keys `1`–`4` to presets and `p`/`?` to status.
-- **Uninterrupted swap**: `DriveEngine::switch_preset` preserves the 30 GB logical block count, serial number, spindle state, and active iSCSI TCP connection while atomically rebuilding the ZBR geometry and seek curve and sending `MechanicalEvent::SwitchProfile` to `HddSynth`, which smoothly ramps RPM (5400 ↔ 7200 RPM) and slews continuous bearing timbre parameters over ~40 ms without clicks.
+- **Uninterrupted swap**: `DriveEngine::switch_preset` preserves the 30 GB logical block count, serial number, spindle state, and active iSCSI TCP connection while atomically rebuilding the ZBR geometry and seek curve and sending `MechanicalEvent::SwitchProfile` to `HddSynth`, which smoothly ramps RPM (5400 ↔ 7200 RPM).

@@ -1,8 +1,8 @@
 [package]
 name = "spindlesim"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Mechanically accurate 2000-era IDE hard drive simulator with local iSCSI target and real-time synthesized speaker audio"
+description = "Mechanically accurate 2000-era IDE hard drive simulator with local iSCSI target and real-time sampled drive audio"
 license = "MIT"
 keywords = ["hdd", "iscsi", "retro", "simulator", "audio"]
 categories = ["emulators", "multimedia::audio", "simulation"]

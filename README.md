@@ -1,8 +1,8 @@
 # spindlesim
 
-A mechanically accurate ~2000–2002 30 GB IDE hard drive simulator with a local iSCSI target and real-time synthesized speaker audio.
+A mechanically accurate ~2000–2002 30 GB IDE hard drive simulator with a local iSCSI target and real-time sampled drive audio.
 
-Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to experience authentic Zoned Bit Recording (ZBR) throughput, non-linear actuator seek latency, rotational latency, spindle spin-up/spin-down, and the quiet spindle hum and seek chatter of a closed desktop tower through your host speakers.
+Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to experience authentic Zoned Bit Recording (ZBR) throughput, non-linear actuator seek latency, rotational latency, spindle spin-up/spin-down, and the quiet spindle hum and seek chatter of a vintage desktop drive through your host speakers.
 
 ## Features
 
@@ -14,11 +14,9 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
   - Continuous platter rotation angle tracked at exact RPM, plus cylinder/head skew.
   - Calibrated non-linear voice-coil seek curve (square-root acceleration phase for short seeks, linear coast phase for long seeks) matching track-to-track, average, and full-stroke specs.
   - Head-switch time, spindle spin-up/spin-down state machine, and optional toggleable drive buffer cache (2 MiB default, `--cache-mb 0` to disable).
-- **Real-time synthesized HDD audio (`cpal`) + WAV renderer**:
-  - Recording-calibrated shaft tones, bearing noise and drive-cage resonances. The same synthesizer drives the speakers, live WAV recorder and offline samples. See the [recording measurements and audition commands](docs/acoustics.md).
-  - Spindle spin-up/spin-down pitch ramps sweeping naturally through chassis modes, with independent `--spindle-volume` control.
-  - Polyphonic voice-coil actuator recoil and braking impulses scaled by seek distance and actuator velocity (rapid crisp ticks during defrag/boot, weighty chassis-resonant clacks on full-stroke seeks).
-  - Damped retract, latch and rebound on spin-down.
+- **Recorded HDD audio (`cpal`) and WAV renderer**:
+  - Each preset plays a different recording of a related drive. The motor, head movements and shutdown all come from that drive. Recordings are embedded in the binary. The speakers, live WAV recorder and offline samples use the same engine. See the [listening notes and audition commands](docs/acoustics.md).
+  - Control the motor volume separately with `--spindle-volume`.
 - **Live mechanical hard drive visualizer (`spindlesim viz` / `--viz`)**:
   - Compact, resizable native cutaway window showing the brushed-aluminum chassis, spinning metallic platter synced to live RPM, ZBR zone rings, glowing cyan read and amber write track highlights, and pivoting voice-coil actuator arm sweeping smoothly across cylinders.
   - Connects over the local loopback control socket (`TELEMETRY` / `STREAM`) without blocking iSCSI I/O or audio, so you can open or close the visualizer anytime without restarting `spindlesim` or VirtualBox.
@@ -26,7 +24,7 @@ Attach it to a VirtualBox Windows XP virtual machine (or any iSCSI initiator) to
 - **Live on-the-fly drive preset switching**:
   - Switch between all four 2000-era drive models while Windows XP is running without dropping the iSCSI session or restarting the VM.
   - Works both via local CLI control (`spindlesim switch <preset>` / `spindlesim status`) for background runs and via interactive terminal keys (`1`–`4`, `p` / `?`) when attached to a TTY.
-  - Smoothly ramps spindle pitch between 5400 and 7200 RPM and crossfades bearing whine, rumble, and seek acoustics click-free while swapping the seek curve and ZBR transfer profile.
+  - Smoothly ramps spindle pitch between 5400 and 7200 RPM while swapping the seek curve and ZBR transfer profile.
 
 ## Drive Presets
 
@@ -78,8 +76,8 @@ Audio playback uses WASAPI natively via `cpal`, and sparse backing files automat
    - `--control <ip:port>` — loopback control socket for live preset switching and visualizer telemetry (default `127.0.0.1:3261`; pass `--no-control` to disable)
    - `--viz` — launch the live mechanical hard drive visualizer window alongside the simulator
    - `--iqn <iqn>` — default `iqn.2000-01.local.spindlesim:hdd0`
-   - `--wav-out <file.wav>` — record live synthesized audio to a 16-bit PCM WAV file
-   - `--demo-wav --wav-out demo.wav` — render a standalone 9.5-second acoustic test WAV (spin-up, idle, short defrag seeks, long seeks, head park and spin-down) without starting the iSCSI server
+   - `--wav-out <file.wav>` — record live audio to a 16-bit PCM WAV file
+   - `--demo-wav --wav-out demo.wav` — render a standalone acoustic test WAV using the selected drive’s ramp times (spin-up, idle, short defrag seeks, long seeks, head park and spin-down) without starting the iSCSI server
    - `--no-audio` — run silently without opening an audio device
    - `--verbose` — print per-I/O cylinder, zone, seek, rotational, and transfer timings to stderr
 
@@ -113,7 +111,7 @@ Audio playback uses WASAPI natively via `cpal`, and sparse backing files automat
    - **Linux / macOS:** `./scripts/create-xp-vm.sh "Windows XP Retro" /path/to/winxp.iso`
    - **Windows (PowerShell):** `.\scripts\create-xp-vm.ps1 -VmName "Windows XP Retro" -IsoPath C:\path\to\winxp.iso`
 
-   See [docs/virtualbox-xp.md](docs/virtualbox-xp.md) for the full step-by-step VirtualBox setup guide and [docs/architecture.md](docs/architecture.md) for details on the physics model, iSCSI implementation, and audio synthesizer.
+   See [docs/virtualbox-xp.md](docs/virtualbox-xp.md) for the full step-by-step VirtualBox setup guide and [docs/architecture.md](docs/architecture.md) for details on the physics model, iSCSI implementation, and audio engine.
 
 ## License
 

@@ -7,29 +7,26 @@ Sources (all permissively licensed — see assets/samples/LICENSES.md):
 - wd.mp3      (CC0 1.0, conath, Freesound 465592 — Western Digital 7200 RPM)
 - park.mp3    (CC BY 4.0, eardeer, Freesound 401271 — Toshiba MQ01UBD100 contact mic)
 """
-import os, subprocess, sys
+import os
+from pathlib import Path
+import subprocess
+import sys
+
 import numpy as np
-from scipy.io import wavfile
-from scipy.ndimage import median_filter
+from scipy.ndimage import gaussian_filter, median_filter
 from scipy.signal import butter, sosfiltfilt, stft, istft, find_peaks
 
-REF = sys.argv[1] if len(sys.argv) > 1 else "/root/.local/share/spindlesim/reference-recordings"
-TMP = "/tmp/spindlesim-listen"
-OUT_ASSETS = "/root/spindlesim/assets/samples"
-os.makedirs(TMP, exist_ok=True)
+REF = sys.argv[1] if len(sys.argv) > 1 else Path.home() / ".local/share/spindlesim/reference-recordings"
+OUT_ASSETS = Path(__file__).resolve().parents[1] / "assets" / "samples"
 SR = 24000
 
 
 def load_24k(fname):
-    wav = f"{TMP}/_{fname}.24k.wav"
-    if not os.path.exists(wav):
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", f"{REF}/{fname}", "-ar", str(SR), "-ac", "1", wav],
-            check=True,
-        )
-    sr, data = wavfile.read(wav)
-    assert sr == SR
-    return data.astype(np.float64) / 32768.0
+    pcm = subprocess.check_output(
+        ["ffmpeg", "-v", "error", "-i", f"{REF}/{fname}", "-ar", str(SR),
+         "-ac", "1", "-f", "s16le", "-"]
+    )
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768.0
 
 
 def biquad_peak(fc, gain_db, q, sr=SR):
@@ -81,7 +78,6 @@ def preserve_harmonics_suppress_hiss(x, floor=0.04, harmonic_boost=1.35, hiss_st
     noverlap = 768
     freqs, _, Z = stft(x, fs=SR, nperseg=nperseg, noverlap=noverlap)
     mag = np.abs(Z)
-    phase = np.angle(Z)
 
     # Local median across frequency bins estimates the broadband noise floor;
     # narrowband real motor harmonics protrude sharply above the local median.
@@ -102,13 +98,10 @@ def preserve_harmonics_suppress_hiss(x, floor=0.04, harmonic_boost=1.35, hiss_st
     freq_blend = np.clip((freqs - (hiss_start_hz - 150.0)) / 300.0, 0.0, 1.0)[:, None]
     final_gain = 1.0 * (1.0 - freq_blend) + gain * freq_blend
 
-    # 3-tap temporal smoothing prevents STFT musical-noise shimmer.
-    if final_gain.shape[1] >= 3:
-        smoothed = final_gain.copy()
-        smoothed[:, 1:-1] = 0.25 * final_gain[:, :-2] + 0.50 * final_gain[:, 1:-1] + 0.25 * final_gain[:, 2:]
-        final_gain = smoothed
-
-    _, y = istft(mag * final_gain * np.exp(1j * phase), fs=SR, nperseg=nperseg, noverlap=noverlap)
+    # Isolated bins opening and closing sound like little whistles. Smooth
+    # the mask over neighboring bins and frames, retaining the original phase.
+    final_gain = gaussian_filter(final_gain, sigma=(1.4, 2.5))
+    _, y = istft(Z * final_gain, fs=SR, nperseg=nperseg, noverlap=noverlap)
     return y[: len(x)]
 
 
@@ -133,12 +126,13 @@ def harmonic_spindle_filter(
     # Gentle closed-case high-frequency rolloff (preserves 1-5 kHz harmonics, cuts >6 kHz air hiss).
     sos_lp = butter(2, lp_hz / (SR / 2), btype="low", output="sos")
     y = sosfiltfilt(sos_lp, y)
+    # Forward/backward filtering applies each EQ twice. Specify net dB here.
     if abs(low_shelf_db) > 0.1:
-        y = sosfiltfilt(biquad_lowshelf(low_shelf_hz, low_shelf_db, 0.7), y)
+        y = sosfiltfilt(biquad_lowshelf(low_shelf_hz, low_shelf_db / 2, 0.7), y)
     if abs(panel_db) > 0.1:
-        y = sosfiltfilt(biquad_peak(panel_hz, panel_db, 1.6), y)
+        y = sosfiltfilt(biquad_peak(panel_hz, panel_db / 2, 1.6), y)
     if abs(harm_db) > 0.1:
-        y = sosfiltfilt(biquad_peak(harm_hz, harm_db, harm_q), y)
+        y = sosfiltfilt(biquad_peak(harm_hz, harm_db / 2, harm_q), y)
     return y
 
 
@@ -244,6 +238,11 @@ def main():
     wd = load_24k("wd.mp3")
     park = load_24k("park.mp3")
 
+    # The WD switch-off strike occurs at 21.012 s. Align its peak with
+    # the quieter contact-mic layer about 100 ms into the park clip.
+    wd_idle_raw = wd[int(15.5 * SR) : int(18.0 * SR)]
+    wd_park_raw = spectral_subtract_idle(wd[int(20.91 * SR) : int(21.16 * SR)], wd_idle_raw, alpha=1.25)
+    wd_latch = wd_park_raw / (np.max(np.abs(wd_park_raw)) + 1e-9)
     pk_idle_raw = park[int(40.0 * SR) : int(42.5 * SR)]
     pk_raw = spectral_subtract_idle(park[int(53.15 * SR) : int(53.40 * SR)], pk_idle_raw, alpha=1.35)
 
@@ -258,14 +257,14 @@ def main():
             x,
             lp_hz=5600,
             low_shelf_hz=260,
-            low_shelf_db=-8.5,
+            low_shelf_db=-7.5,
             panel_hz=155,
             panel_db=2.0,
             harm_hz=2200,
-            harm_db=6.5,
+            harm_db=5.7,
             harm_q=0.75,
             harmonic_boost=1.55,
-            hiss_floor=0.035,
+            hiss_floor=0.15,
         )
 
     def shape_a_park(x):
@@ -279,8 +278,9 @@ def main():
     a_seeks = [fade_edges(shape_a_park(s), 2.5, 16.0) for s in a_seeks_raw]
     a_park = fade_edges(
         shape_a_park(
-            sg_park_raw / (np.max(np.abs(sg_park_raw)) + 1e-9) * 0.55
-            + pk_raw / (np.max(np.abs(pk_raw)) + 1e-9) * 0.45
+            sg_park_raw / (np.max(np.abs(sg_park_raw)) + 1e-9) * 0.28
+            + wd_latch * 0.64
+            + pk_raw / (np.max(np.abs(pk_raw)) + 1e-9) * 0.08
         ),
         2.0,
         25.0,
@@ -295,10 +295,8 @@ def main():
     a_park = a_park * (0.74 / (np.max(np.abs(a_park)) + 1e-9))
 
     # --- BANK B: Smooth closed steel tower (WD 7200 RPM turbine-like harmonics) ---
-    wd_idle_raw = wd[int(15.5 * SR) : int(18.0 * SR)]
     wd_spinup_raw = wd[int(3.6 * SR) : int(9.6 * SR)]
-    wd_spindown_raw = wd[int(23.5 * SR) : int(27.5 * SR)]
-    wd_park_raw = spectral_subtract_idle(wd[int(23.45 * SR) : int(23.70 * SR)], wd_idle_raw, alpha=1.25)
+    wd_spindown_raw = wd[int(21.18 * SR) : int(25.18 * SR)]
 
     def shape_b_spindle(x):
         return harmonic_spindle_filter(
@@ -312,7 +310,7 @@ def main():
             harm_db=6.0,
             harm_q=0.80,
             harmonic_boost=1.50,
-            hiss_floor=0.035,
+            hiss_floor=0.15,
         )
 
     def shape_b_park(x):
@@ -325,8 +323,8 @@ def main():
     b_seeks = [fade_edges(shape_b_park(s), 3.0, 18.0) for s in b_seeks_raw]
     b_park = fade_edges(
         shape_b_park(
-            wd_park_raw / (np.max(np.abs(wd_park_raw)) + 1e-9) * 0.65
-            + pk_raw / (np.max(np.abs(pk_raw)) + 1e-9) * 0.35
+            wd_latch * 0.93
+            + pk_raw / (np.max(np.abs(pk_raw)) + 1e-9) * 0.07
         ),
         2.5,
         30.0,
@@ -358,7 +356,7 @@ def main():
             harm_db=3.5,
             harm_q=0.75,
             harmonic_boost=1.40,
-            hiss_floor=0.035,
+            hiss_floor=0.15,
         )
 
     def shape_c_park(x):
@@ -371,8 +369,9 @@ def main():
     c_seeks = [fade_edges(shape_c_park(s), 2.5, 16.0) for s in c_seeks_raw]
     c_park = fade_edges(
         shape_c_park(
-            ibm_park_raw / (np.max(np.abs(ibm_park_raw)) + 1e-9) * 0.60
-            + pk_raw / (np.max(np.abs(pk_raw)) + 1e-9) * 0.40
+            ibm_park_raw / (np.max(np.abs(ibm_park_raw)) + 1e-9) * 0.31
+            + wd_latch * 0.61
+            + pk_raw / (np.max(np.abs(pk_raw)) + 1e-9) * 0.08
         ),
         2.0,
         25.0,

@@ -82,4 +82,4 @@ VBoxManage storageattach "$VM" \
 
 - **Pure mechanical latency (no buffer cache):** pass `--cache-mb 0` to `spindlesim` to feel every single read/write hit the platter.
 - **Adjusting idle whine:** pass `--spindle-volume 0.35` if you want softer idle whine while keeping crisp seek clicks.
-- **Always shut down the VM before stopping `spindlesim`** so Windows XP flushes NTFS metadata cleanly. Pressing `Ctrl+C` in `spindlesim` syncs the sparse image and plays the head-park clunk and spindle spin-down.
+- **Always shut down the VM before stopping `spindlesim`** so Windows XP flushes NTFS metadata cleanly. Pressing `Ctrl+C` in `spindlesim` syncs the sparse image, finalizes any WAV recording and exits promptly. To hear a full shutdown, stop the virtual drive from the guest while the simulator is still running or use the standalone demo.

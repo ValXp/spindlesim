@@ -1,36 +1,19 @@
-# A desktop drive heard from the desk
+# Recorded drive sounds
 
-The listening position is near a closed steel PC tower. `spindlesim` drives a hybrid real-sample and physical-transient engine directly from live disk I/O:
+Each preset uses one [CC0 recording](../assets/samples/LICENSES.md) throughout the cycle. These are related models. The Fireball EX and Caviar BB recordings have different nominal RPM from the presets. The DiamondMax Plus 8 has a different bearing design. The IBM donor is a 22GXP.
 
-- **Real recorded spindle spin-up, seamless crossfaded idle loop, and spin-down coast**, processed with tonal/harmonic-preserving STFT broadband hiss suppression so the real sweeping metallic spindle harmonics (500 Hz–5 kHz) sing clearly without close-mic rushing air hiss.
-- **Crisp, dry voice-coil actuator recoil/braking seek clicks** coupled into a 2000s stamped-steel drive-cage and ATX chassis modal resonator bank (198 Hz panel, 360 Hz cage, 628 Hz mount, 1324 Hz ring) with a 6.1 kHz enclosure rolloff.
-- **Real mechanical head-park retract/latch** on SCSI stop and clean shutdown, shaped to match the brighter harmonic motor and crisp seek clicks without synthetic blips.
-
-| Audition | Simulator preset | Character |
-| --- | --- | --- |
-| A | `quantum-fireball` | Classic stamped-steel ATX tower (Seagate ST314220A motor bank). Rich metallic 7200 RPM harmonics and crisp, dry 3650 Hz seek clicks. |
-| B | `maxtor-diamondmax` | Smooth closed steel tower (WD 7200 RPM motor bank). Smoother turbine-like harmonic whine with tighter 2600 Hz seek clicks. |
-| C | `ibm-deskstar-75gxp` | Resonant floor-standing steel tower (IBM DJNA-371350 motor bank). Iconic singing Deskstar harmonic chorus with punchy 2350 Hz chatter. |
-
-The fourth preset (`wd-caviar`, 5400 RPM) uses Bank B played back at its physical `5400 / 7200` speed ratio.
-
-## Generating audition clips
-
-Use the preset with the simulator or its live `switch` command. Generate all five 48 kHz mono audition WAVs (normalized cleanly to −2.5 dBFS) with the example:
+The default launch selects Quantum. A guest read starts the drive, or `--spin-up-on-start` starts it immediately. The terminal prints the donor and Freesound ID. Switch presets with the live controls, keyboard or visualizer. A guest STOP parks the head and plays the full rundown. Quitting the app saves the disk and WAV promptly, including during a rundown.
 
 ```sh
+spindlesim --demo-wav --wav-out demo.wav
+cargo run --release --example activity -- --preset wd-caviar --compact --output caviar.wav
 cargo run --release --example audition -- --preset quantum-fireball --output samples/A
 ```
 
-The slow and fast workloads submit live reads to `DrivePhysics`. Spin-down includes the retract and full coast to silence. The isolated `head-park.wav` clip triggers the latch one second into the steady idle bed.
+Speakers, live WAVs and offline examples use the same player. The offline examples repeat the same sequence. Live sessions vary the idle starting phase and choice of strokes. Idle uses a phase-aligned crossfade inside a loop. An individual drive still repeats its own idle texture. Spin-up and shutdown use recorded transitions fitted to each preset’s duration. A custom RPM changes idle speed. The pitch contours of the recorded transitions are fixed per preset.
 
-## Bundled sample sources and licenses
+Only head movement triggers read chatter. Short and long movements draw from different sets of impacts. The Fireball recording contains calibration strokes. The other three supply strokes from write activity. These stand in for read seeks. Comparisons to these recordings confirm source use. Exact acoustics of the simulated models remain unverified.
 
-All embedded samples under `assets/samples/` are derived from permissively licensed real hard drive recordings (see `assets/samples/LICENSES.md` for full notices and `scripts/build_samples.py` for the reproducible extraction pipeline):
+## Rebuild the banks
 
-- **Seagate ST314220A** by `viertelnachvier` — CC0 1.0 Public Domain ([Freesound 321503](https://freesound.org/people/viertelnachvier/sounds/321503/))
-- **IBM DJNA-371350** by `viertelnachvier` — CC0 1.0 Public Domain ([Freesound 321502](https://freesound.org/people/viertelnachvier/sounds/321502/))
-- **7200 RPM Western Digital power cycle** by `conath` — CC0 1.0 Public Domain ([Freesound 465592](https://freesound.org/people/conath/sounds/465592/))
-- **Toshiba MQ01UBD100 power-off latch** by `eardeer` — CC BY 4.0 ([Freesound 401271](https://freesound.org/people/eardeer/sounds/401271/))
-
-Silent PC Review's closed-case Antec SLK3000B and P180 recordings served solely as acoustic/ear reference targets for closed-tower EQ and are not redistributed.
+Normal builds use the committed PCM. To regenerate it, save the four linked high-quality previews as `143211.mp3`, `143224.mp3`, `143209.mp3` and `143223.mp3` in one directory. Run `python3 scripts/build_recordings.py DIRECTORY` with NumPy, SciPy and FFmpeg with Rubber Band support. Then run `cargo test --all-targets`.

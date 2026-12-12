@@ -823,7 +823,7 @@ fn test_live_audio_synth_profile_switch_smooth_ramp_and_no_glitch() {
         assert!(stopped_synth.next_sample().abs() < 1e-5);
     }
     assert!(stopped_synth.current_rpm() < 1.0);
-    assert!((stopped_synth.profile().seek_body_hz - wd.acoustic.seek_body_hz).abs() < 1e-3);
+    assert_eq!(stopped_synth.profile(), wd.acoustic);
 
     // 2. Spin up to 7200 RPM, then live-switch to 5400 RPM WD Caviar and verify smooth ramp.
     let mut synth = HddSynth::new(44_100.0, qf.acoustic, 0.85, 0.70);
@@ -885,7 +885,7 @@ fn test_live_audio_synth_profile_switch_smooth_ramp_and_no_glitch() {
         "expected ~7200 RPM after switching back to Deskstar, got {}",
         synth.current_rpm()
     );
-    assert!((synth.profile().seek_click_hz - ibm.acoustic.seek_click_hz).abs() < 1e-3);
+    assert_eq!(synth.profile(), ibm.acoustic);
 }
 
 #[test]
@@ -1046,51 +1046,42 @@ fn band_rms_energy(samples: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -> f
 }
 
 #[test]
-fn test_closed_case_spindle_and_seek_balance() {
-    // Verify harmonic-rich, hiss-free spindle motors and crisp, dry actuator seek clicks.
-    let sr = 48_000.0;
-    for preset in PRESETS {
-        let mut synth = HddSynth::new(sr, preset.acoustic, 0.85, 0.70);
-        synth.apply_event(MechanicalEvent::SpinUp {
-            target_rpm: preset.rpm,
-            duration_secs: 0.25,
+fn test_caviar_spindle_approaches_90hz() {
+    let preset = find_preset("wd-caviar").unwrap();
+    let sr = 24_000.0;
+    let mut synth = HddSynth::new(sr, preset.acoustic, 1.0, 1.0);
+    synth.apply_event(MechanicalEvent::SpinUp {
+        target_rpm: preset.rpm,
+        duration_secs: preset.spin_up_secs,
+    });
+    // The 5400 RPM spindle should already be close to 90 Hz late in startup.
+    for _ in 0..((preset.spin_up_secs - 1.1) * sr as f64) as usize {
+        synth.next_sample();
+    }
+    let segment: Vec<_> = (0..7200).map(|_| synth.next_sample()).collect();
+    let shaft = band_rms_energy(&segment, sr, 84.0, 97.0);
+    let overspeed = band_rms_energy(&segment, sr, 110.0, 123.0);
+    assert!(shaft > 2.0 * overspeed, "shaft={shaft}, overspeed={overspeed}");
+}
+
+#[test]
+fn test_short_coast_does_not_raise_spindle_pitch() {
+    let sr = 24_000.0;
+    for name in ["quantum-fireball", "ibm-deskstar-75gxp"] {
+        let preset = find_preset(name).unwrap();
+        let mut synth = HddSynth::new(sr, preset.acoustic, 1.0, 1.0);
+        synth.apply_event(MechanicalEvent::SpinDown {
+            from_rpm: preset.rpm,
+            duration_secs: preset.spin_down_secs,
         });
-        for _ in 0..24_000 {
+        // Isolate the coast 150–330 ms after stopping, clear of the idle blend.
+        for _ in 0..3600 {
             synth.next_sample();
         }
-        let idle: Vec<_> = (0..4096).map(|_| synth.next_sample()).collect();
-        let low = band_rms_energy(&idle, sr, 50.0, 350.0);
-        let harmonics = band_rms_energy(&idle, sr, 500.0, 4500.0);
-        let hf_hiss = band_rms_energy(&idle, sr, 6500.0, 11500.0);
-        assert!(low > 0.001, "{} missing spindle fundamental", preset.id);
-        assert!(
-            harmonics > low * 0.25,
-            "{} missing rich spindle motor harmonics: low={low}, harmonics={harmonics}",
-            preset.id
-        );
-        assert!(
-            hf_hiss < harmonics * 0.15,
-            "{} excessive high-frequency idle hiss: harmonics={harmonics}, hf_hiss={hf_hiss}",
-            preset.id
-        );
-
-        // Isolate a full-stroke actuator seek transient inside the Hann window.
-        let mut strike = HddSynth::new(sr, preset.acoustic, 1.0, 0.0);
-        let mut samples = vec![0.0; 640];
-        strike.apply_event(MechanicalEvent::Seek {
-            distance_cylinders: 12000,
-            distance_fraction: 0.85,
-            duration_ms: 16.5,
-            velocity_norm: 0.96,
-        });
-        samples.extend((640..2048).map(|_| strike.next_sample()));
-        let body = band_rms_energy(&samples, sr, 70.0, 550.0);
-        let click = band_rms_energy(&samples, sr, 1000.0, 5500.0);
-        assert!(
-            body > 0.003 && click > body * 0.20,
-            "{} missing chassis body or crisp seek click: body={body}, click={click}",
-            preset.id
-        );
+        let coast: Vec<_> = (0..4320).map(|_| synth.next_sample()).collect();
+        let shaft = band_rms_energy(&coast, sr, 95.0, 120.0);
+        let overspeed = band_rms_energy(&coast, sr, 130.0, 160.0);
+        assert!(shaft > overspeed, "{name} shaft={shaft}, overspeed={overspeed}");
     }
 }
 
@@ -1395,4 +1386,40 @@ fn test_turbo_mode_bypasses_mechanical_delays_and_toggles_via_control() {
     shutdown.store(true, Ordering::SeqCst);
     ctrl.join();
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn each_rendered_idle_retains_its_own_recorded_motor_line() {
+    // Four measured narrow bands after adapting the donor shaft speeds.
+    // Compare against the other recordings at identical output rates.
+    let tones = [9119., 575., 1443., 6269.];
+    for rate in [44_100., 48_000.] {
+        let mut energy = [[0.; 4]; 4];
+        for (i, p) in PRESETS.iter().enumerate() {
+            let mut player = HddSynth::new(rate, p.acoustic, 0.85, 0.7);
+            player.apply_event(MechanicalEvent::SpinUp {
+                target_rpm: p.rpm,
+                duration_secs: p.spin_up_secs,
+            });
+            for _ in 0..((p.spin_up_secs + 0.3) * rate as f64) as usize {
+                player.next_sample();
+            }
+            let idle: Vec<_> = (0..16384).map(|_| player.next_sample()).collect();
+            let hz = p.rpm as f32 / 60.;
+            assert!(band_rms_energy(&idle, rate, hz - 10., hz + 10.) > 0.001);
+            for (j, tone) in tones.iter().enumerate() {
+                energy[i][j] = band_rms_energy(&idle, rate, tone - 12., tone + 12.);
+            }
+        }
+        for i in 0..4 {
+            for j in 0..4 {
+                if i != j {
+                    assert!(
+                        energy[i][i] > energy[j][i],
+                        "recording {i}, {rate} Hz: {energy:?}"
+                    );
+                }
+            }
+        }
+    }
 }

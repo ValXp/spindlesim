@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
-use crate::physics::ramp_rpm;
+use crate::physics::{coast_progress, ramp_rpm};
 use crate::presets::{DrivePreset, PRESETS};
 
 /// High-level mechanical operating state of the drive for live telemetry and visualization.
@@ -370,6 +370,7 @@ pub struct TelemetryHub {
     spindle_target_rpm: AtomicU64,
     spindle_ramp_start_us: AtomicU64,
     spindle_ramp_dur_us: AtomicU64,
+    brake_delay_us: AtomicU64,
     phase_base_rev: AtomicU64,
     phase_ref_us: AtomicU64,
     total_cylinders: AtomicU32,
@@ -414,6 +415,7 @@ impl TelemetryHub {
             spindle_target_rpm: AtomicU64::new(rpm.to_bits()),
             spindle_ramp_start_us: AtomicU64::new(0),
             spindle_ramp_dur_us: AtomicU64::new(0),
+            brake_delay_us: AtomicU64::new(0),
             phase_base_rev: AtomicU64::new(0.0f64.to_bits()),
             phase_ref_us: AtomicU64::new(0),
             total_cylinders: AtomicU32::new(total_cylinders.max(1)),
@@ -505,7 +507,9 @@ impl TelemetryHub {
                 } else {
                     let frac = (now_us.saturating_sub(ramp_start) as f64 / ramp_dur as f64)
                         .clamp(0.0, 1.0);
-                    let cur = f64::from(ramp_rpm(from_rpm as f32, 0.0, frac as f32));
+                    let delay = self.brake_delay_us.load(Ordering::Relaxed) as f32;
+                    let (progress, _) = coast_progress(frac as f32, delay / ramp_dur as f32);
+                    let cur = f64::from(ramp_rpm(from_rpm as f32, 0.0, progress));
                     (cur, 0.5 * (from_rpm + cur))
                 }
             }
@@ -535,6 +539,9 @@ impl TelemetryHub {
         let (cur_rpm, _) = self.checkpoint_phase(now);
         let start_rpm = if cur_rpm > 1.0 { cur_rpm } else { from_rpm };
         let dur_us = (duration_secs.max(0.0) * 1_000_000.0) as u64;
+        let idx = self.preset_index.load(Ordering::Relaxed) as usize;
+        let delay = PRESETS.get(idx).map_or(0.0, |p| p.brake_delay_secs);
+        self.brake_delay_us.store((delay * 1_000_000.0) as u64, Ordering::Relaxed);
         self.spindle_from_rpm.store(start_rpm.to_bits(), Ordering::Relaxed);
         self.spindle_ramp_start_us.store(now, Ordering::Relaxed);
         self.spindle_ramp_dur_us.store(dur_us, Ordering::Relaxed);

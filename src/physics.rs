@@ -37,6 +37,43 @@ pub(crate) fn ramp_rpm(start: f32, target: f32, u: f32) -> f32 {
     }
 }
 
+/// The Deskstar has delayed braking and a faster middle section.
+/// The extra time is part of the event duration. Cap it for short custom ramps.
+/// Return progress for shaft speed and the slower decay of surface noise.
+pub(crate) fn coast_progress(u: f32, delay_fraction: f32) -> (f32, f32) {
+    if delay_fraction <= 0.0 {
+        return (u, u);
+    }
+    let delay = delay_fraction.min(0.5);
+    // With cubic onset, the clock has advanced by one third of the
+    // transition time when its rate reaches one. Both value and slope join.
+    let transition = 1.5 * delay;
+    let elapsed = if u < transition {
+        u * (u / transition).powi(2) / 3.0
+    } else {
+        u - delay
+    };
+    let progress = elapsed / (1.0 - delay);
+    // The delayed brake reaches half speed sooner, then releases. The
+    // correction joins the original curve with zero slope at both ends.
+    // Its maximum slope magnitude is below 0.47, so time never reverses.
+    let t = ((progress - 0.20) / 0.60).clamp(0.0, 1.0);
+    (progress + 0.09 * (4.0 * t * (1.0 - t)).powi(2), progress)
+}
+
+#[test]
+fn delayed_braking_advances_pitch_without_accelerating_the_fade() {
+    let delay = 0.30 / 4.20;
+    for i in 0..=100 {
+        let u = i as f32 / 100.0;
+        assert_eq!(coast_progress(u, 0.0), (u, u));
+    }
+    let (shaft, fade) = coast_progress(delay + 0.5 * (1.0 - delay), delay);
+    assert!((fade - 0.5).abs() < 1e-6);
+    assert!(shaft > fade);
+    assert_eq!(coast_progress(1.0, delay), (1.0, 1.0));
+}
+
 /// Current state of the drive spindle motor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpindleState {

@@ -1,62 +1,65 @@
-//! Embedded real recorded closed-case hard drive sample banks.
-//!
-//! All bundled samples are derived from permissively licensed real hard drive
-//! recordings (CC0 1.0 Public Domain and CC BY 4.0 with attribution—see
-//! `assets/samples/LICENSES.md`), shaped for a heavy closed steel PC tower
-//! sitting on the floor at desk listening distance.
-
+//! Mono 16-bit drive recordings. See assets/samples/LICENSES.md.
 use std::sync::OnceLock;
 
-/// Native sample rate of all embedded mono 16-bit PCM sample banks.
-pub const BANK_SAMPLE_RATE: f32 = 24_000.0;
-
-/// Number of distinct real mechanical seek slices per bank (sorted light -> heavy).
-pub const SEEK_SLICE_COUNT: usize = 16;
-
-/// Identifies which real recorded drive/case sample bank a preset uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SampleBankId {
-    /// Bank A: Seagate ST314220A (CC0) in a classic stamped-steel ATX tower.
-    BankA,
-    /// Bank B: Western Digital 7200 RPM (CC0) + damped seeks in a sound-damped steel tower.
-    BankB,
-    /// Bank C: IBM DJNA-371350 (CC0) in a resonant floor-standing steel tower.
-    BankC,
+pub(crate) const RATE: f64 = 44100.0;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recording {
+    Fireball,
+    DiamondMax,
+    Deskstar,
+    Caviar,
 }
 
-/// Decoded mono `f32` real-drive sample bank, initialized lazily once per process.
-pub struct SampleBank {
-    pub id: SampleBankId,
-    pub sample_rate: f32,
-    pub nominal_rpm: f32,
-    pub spin_up: Vec<f32>,
+pub(crate) struct SampleBank {
+    pub up: Vec<f32>,
     pub idle: Vec<f32>,
-    pub spin_down: Vec<f32>,
-    pub head_park: Vec<f32>,
-    pub seeks: Vec<Vec<f32>>,
+    pub down: Vec<f32>,
+    pub park: Vec<f32>,
+    pub seeks: Vec<f32>,
 }
 
-static BANK_A: OnceLock<SampleBank> = OnceLock::new();
-static BANK_B: OnceLock<SampleBank> = OnceLock::new();
-static BANK_C: OnceLock<SampleBank> = OnceLock::new();
+macro_rules! bank {
+    ($id:literal) => {{
+        static BANK: OnceLock<SampleBank> = OnceLock::new();
+        macro_rules! pcm {
+            ($name:literal) => {
+                decode_pcm_i16(include_bytes!(concat!(
+                    "../assets/samples/",
+                    $id,
+                    "/",
+                    $name,
+                    ".pcm"
+                )))
+            };
+        }
+        BANK.get_or_init(|| SampleBank {
+            up: pcm!("spin_up"),
+            idle: pcm!("idle"),
+            down: pcm!("spin_down"),
+            park: pcm!("head_park"),
+            seeks: pcm!("seeks"),
+        })
+    }};
+}
 
-const BANK_A_SPIN_UP: &[u8] = include_bytes!("../assets/samples/bank_a/spin_up.pcm");
-const BANK_A_IDLE: &[u8] = include_bytes!("../assets/samples/bank_a/idle.pcm");
-const BANK_A_SPIN_DOWN: &[u8] = include_bytes!("../assets/samples/bank_a/spin_down.pcm");
-const BANK_A_HEAD_PARK: &[u8] = include_bytes!("../assets/samples/bank_a/head_park.pcm");
-const BANK_A_SEEKS: &[u8] = include_bytes!("../assets/samples/bank_a/seeks.pcm");
-
-const BANK_B_SPIN_UP: &[u8] = include_bytes!("../assets/samples/bank_b/spin_up.pcm");
-const BANK_B_IDLE: &[u8] = include_bytes!("../assets/samples/bank_b/idle.pcm");
-const BANK_B_SPIN_DOWN: &[u8] = include_bytes!("../assets/samples/bank_b/spin_down.pcm");
-const BANK_B_HEAD_PARK: &[u8] = include_bytes!("../assets/samples/bank_b/head_park.pcm");
-const BANK_B_SEEKS: &[u8] = include_bytes!("../assets/samples/bank_b/seeks.pcm");
-
-const BANK_C_SPIN_UP: &[u8] = include_bytes!("../assets/samples/bank_c/spin_up.pcm");
-const BANK_C_IDLE: &[u8] = include_bytes!("../assets/samples/bank_c/idle.pcm");
-const BANK_C_SPIN_DOWN: &[u8] = include_bytes!("../assets/samples/bank_c/spin_down.pcm");
-const BANK_C_HEAD_PARK: &[u8] = include_bytes!("../assets/samples/bank_c/head_park.pcm");
-const BANK_C_SEEKS: &[u8] = include_bytes!("../assets/samples/bank_c/seeks.pcm");
+impl Recording {
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::Fireball => "Quantum Fireball EX / Freesound 143211",
+            Self::DiamondMax => "Maxtor DiamondMax Plus 8 / Freesound 143224",
+            Self::Deskstar => "IBM Deskstar 22GXP / Freesound 143209",
+            Self::Caviar => "WD Caviar WD800BB / Freesound 143223",
+        }
+    }
+    pub(crate) fn bank(self) -> &'static SampleBank {
+        match self {
+            Self::Fireball => bank!("143211"),
+            Self::DiamondMax => bank!("143224"),
+            Self::Deskstar => bank!("143209"),
+            Self::Caviar => bank!("143223"),
+        }
+    }
+}
 
 fn decode_pcm_i16(bytes: &[u8]) -> Vec<f32> {
     let count = bytes.len() / 2;
@@ -66,74 +69,6 @@ fn decode_pcm_i16(bytes: &[u8]) -> Vec<f32> {
         out.push(sample as f32 / 32768.0);
     }
     out
-}
-
-fn decode_seek_slices(bytes: &[u8], count: usize) -> Vec<Vec<f32>> {
-    let all = decode_pcm_i16(bytes);
-    let slice_len = all.len() / count.max(1);
-    let mut slices = Vec::with_capacity(count);
-    for i in 0..count {
-        let start = i * slice_len;
-        let end = (start + slice_len).min(all.len());
-        slices.push(all[start..end].to_vec());
-    }
-    slices
-}
-
-fn build_bank(
-    id: SampleBankId,
-    spin_up: &[u8],
-    idle: &[u8],
-    spin_down: &[u8],
-    head_park: &[u8],
-    seeks: &[u8],
-) -> SampleBank {
-    SampleBank {
-        id,
-        sample_rate: BANK_SAMPLE_RATE,
-        nominal_rpm: 7200.0,
-        spin_up: decode_pcm_i16(spin_up),
-        idle: decode_pcm_i16(idle),
-        spin_down: decode_pcm_i16(spin_down),
-        head_park: decode_pcm_i16(head_park),
-        seeks: decode_seek_slices(seeks, SEEK_SLICE_COUNT),
-    }
-}
-
-/// Return a static reference to the decoded sample bank for `id`.
-pub fn get_bank(id: SampleBankId) -> &'static SampleBank {
-    match id {
-        SampleBankId::BankA => BANK_A.get_or_init(|| {
-            build_bank(
-                SampleBankId::BankA,
-                BANK_A_SPIN_UP,
-                BANK_A_IDLE,
-                BANK_A_SPIN_DOWN,
-                BANK_A_HEAD_PARK,
-                BANK_A_SEEKS,
-            )
-        }),
-        SampleBankId::BankB => BANK_B.get_or_init(|| {
-            build_bank(
-                SampleBankId::BankB,
-                BANK_B_SPIN_UP,
-                BANK_B_IDLE,
-                BANK_B_SPIN_DOWN,
-                BANK_B_HEAD_PARK,
-                BANK_B_SEEKS,
-            )
-        }),
-        SampleBankId::BankC => BANK_C.get_or_init(|| {
-            build_bank(
-                SampleBankId::BankC,
-                BANK_C_SPIN_UP,
-                BANK_C_IDLE,
-                BANK_C_SPIN_DOWN,
-                BANK_C_HEAD_PARK,
-                BANK_C_SEEKS,
-            )
-        }),
-    }
 }
 
 /// Linear interpolation lookup in a finite buffer (returns `0.0` out of bounds).
